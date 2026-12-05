@@ -244,6 +244,7 @@ A check took a beacon node out of use: at start, or at the check each epoch, the
 
 - `journalctl -u eplix | grep 'gets no calls'` shows the node and the value that differs.
 - Check the node: restarted on another network, a wrong `--network` or testnet dir, a fork schedule from an older or newer release, or a node you do not trust. Fix it, then restart the VC to take it back.
+- Rolling upgrade before a fork. The VC's pinned config may schedule a fork at epoch F that a node does not schedule yet (it lists the fork with epoch 2^64-1, or does not list it). The VC still uses that node up to epoch F-2 and logs a warning once per epoch: `journalctl -u eplix | grep 'does not schedule'`. At the check for epoch F-1, which runs as that epoch starts, the node must report epoch F, or the VC drops it, also when the node gives no answer there. The check does not hold the slot: a node that answers it late may still serve one fetch of the duties of epoch F, which come from the state before the fork. So upgrade the VC first, then the nodes one at a time, and finish before epoch F-1. A VC release without epoch F in its pin drops every node that schedules the fork. A node that reports another fork epoch or another fork version is dropped at any time.
 - With one node fewer, the threshold margin is smaller; add a node if only the threshold is left.
 - The VC does not stop when fewer nodes than `ptc_consensus_threshold` are left. It goes on attesting, and every PTC vote after the Gloas fork fails: `EplixDutiesMissed` with `duty="payload_attestation"` shows it.
 

@@ -238,6 +238,11 @@ type BeaconNode =
         Stop: CancellationTokenSource
         /// Broadcast sends to this node still running, also after their broadcast returned.
         mutable Background: int
+        /// Forks the pinned config schedules and the node does not yet (key prefix and pinned
+        /// epoch), from its last pin check. The node is in use until the fork is near.
+        mutable AwaitedForks: (string * Epoch) list
+        /// The epoch the awaited forks were last logged in.
+        mutable AwaitedLogged: Epoch voption
     }
 
 /// `roles`: one entry per client, in the same order; default every role for every node.
@@ -293,6 +298,8 @@ type BeaconNodes
                 Health = NodeHealth.Synced
                 Stop = new CancellationTokenSource()
                 Background = 0
+                AwaitedForks = []
+                AwaitedLogged = ValueNone
             })
         |> Array.ofList
 
@@ -694,6 +701,38 @@ type BeaconNodes
         match this.Shortfall with
         | ValueSome why -> handler why
         | ValueNone -> ()
+
+    /// Records the forks the node's pin check passed without (ChainSpec.checkPinnedAt), empty
+    /// once it schedules them all. Logs a warning for each, once per node and epoch.
+    member _.SetAwaitedForks(client: BeaconClient, awaited: (string * Epoch) list, epoch: Epoch) =
+        let toLog =
+            lock gate (fun () ->
+                let mutable toLog = false
+
+                for n in nodes do
+                    if Object.ReferenceEquals(n.Client, client) then
+                        n.AwaitedForks <- awaited
+
+                        if awaited.IsEmpty then
+                            n.AwaitedLogged <- ValueNone
+                        elif n.AwaitedLogged <> ValueSome epoch then
+                            n.AwaitedLogged <- ValueSome epoch
+                            toLog <- true
+
+                toLog)
+
+        if toLog then
+            for fork, at in awaited do
+                log.Warn
+                    $"beacon node {client.Name} does not schedule {fork}_FORK_EPOCH {at} of the pinned config yet; it stays in use until the check for epoch {at - 1UL} and is dropped there unless it reports that epoch by then: upgrade it"
+
+    /// The forks the node's last pin check passed without.
+    member _.AwaitedForks(client: BeaconClient) : (string * Epoch) list =
+        lock gate (fun () ->
+            nodes
+            |> Array.tryFind (fun n -> Object.ReferenceEquals(n.Client, client))
+            |> Option.map (fun n -> n.AwaitedForks)
+            |> Option.defaultValue [])
 
     /// Whether each node was dropped, in config order.
     member _.Dropped = lock gate (fun () -> nodes |> Array.map (fun n -> n.Name, n.Dropped))

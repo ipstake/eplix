@@ -47,6 +47,7 @@ module FloorImport =
         (config: CoreConfig)
         (pin: AnchorPin)
         (clients: BeaconClient list)
+        (time: TimeProvider)
         (say: string -> unit)
         (ct: CancellationToken)
         =
@@ -63,9 +64,13 @@ module FloorImport =
                         | Error e -> return Ok(Error e)
                         | Ok values ->
                             return
-                                Runner.checkChain b.Name g values pinned pin
-                                |> Result.map (fun (g, s) ->
-                                    Ok(ChainAnchor.ofSpec g.GenesisTime g.GenesisValidatorsRoot s))
+                                Runner.checkChain b.Name g values pinned pin (time.GetUtcNow())
+                                |> Result.map (fun c ->
+                                    for fork, at in c.Awaited do
+                                        say
+                                            $"beacon node {b.Name} does not schedule {fork}_FORK_EPOCH {at} of the pinned config yet"
+
+                                    Ok(ChainAnchor.ofSpec c.Genesis.GenesisTime c.Genesis.GenesisValidatorsRoot c.Spec))
                 }
 
             let! answers = clients |> List.map ask |> Task.WhenAll
@@ -208,7 +213,7 @@ module FloorImport =
                 match!
                     (match pin with
                      | Error e -> Task.FromResult(Error e)
-                     | Ok pin -> chain config pin clients prompt.Say ct)
+                     | Ok pin -> chain config pin clients time prompt.Say ct)
                 with
                 | Error e -> return Error e
                 | Ok(anchor, nodes) ->

@@ -396,11 +396,24 @@ module ChainSpec =
                 | _ -> None)
         |> Map.ofArray
 
-    /// Every key in the pinned config that the beacon node also reports must have the same value.
-    /// The fork schedule keys must be present on both sides, except a fork that one side does
-    /// not list and the other lists as not scheduled (epoch 2^64 - 1): a built-in config written
-    /// before a fork was named still matches a node that knows the fork.
-    let checkPinned (pinned: Map<string, string>) (fromNode: Map<string, string>) : Result<unit, string> =
+    /// What checkPinnedAt accepted.
+    type PinMatch =
+        {
+            /// The node's values, with the pinned epoch and version of each awaited fork in place
+            /// of the node's: the VC runs on the pinned schedule.
+            Values: Map<string, string>
+            /// Forks the pinned config schedules and the node does not yet: the key prefix (such
+            /// as "GLOAS") and the pinned epoch.
+            Awaited: (string * Epoch) list
+        }
+
+    /// The pin check. With `at` (an epoch), a fork the pin schedules at epoch F that the node does
+    /// not list or lists as not scheduled passes while `at` < F - 1, and is returned as awaited.
+    let private checkPins
+        (at: Epoch voption)
+        (pinned: Map<string, string>)
+        (fromNode: Map<string, string>)
+        : Result<(string * Epoch) list, string> =
         let farFuture = normalize (string UInt64.MaxValue)
 
         let unscheduled (m: Map<string, string>) (fork: string) =
@@ -411,13 +424,44 @@ module ChainSpec =
         let absent (m: Map<string, string>) (fork: string) =
             not (m.ContainsKey $"{fork}_FORK_VERSION") && not (m.ContainsKey $"{fork}_FORK_EPOCH")
 
+        let scheduledAt (m: Map<string, string>) (fork: string) =
+            match m.TryFind $"{fork}_FORK_EPOCH" with
+            | Some e when m.ContainsKey $"{fork}_FORK_VERSION" ->
+                match UInt64.TryParse(normalize e, NumberStyles.None, CultureInfo.InvariantCulture) with
+                | true, n when n <> farFutureEpoch -> ValueSome n
+                | _ -> ValueNone
+            | _ -> ValueNone
+        // Forks the pin schedules and the node does not: a node release from before the fork got
+        // its epoch.
+        let behind =
+            [
+                for _, f in forkKeys do
+                    match scheduledAt pinned f with
+                    | ValueSome epoch when absent fromNode f || unscheduled fromNode f -> f, epoch
+                    | _ -> ()
+            ]
+
+        let awaited =
+            match at with
+            | ValueSome now -> behind |> List.filter (fun (_, epoch) -> epoch > 0UL && now < epoch - 1UL)
+            | ValueNone -> []
+
         let excused =
             [
                 for _, f in forkKeys do
                     if (absent pinned f && unscheduled fromNode f) || (absent fromNode f && unscheduled pinned f) then
                         $"{f}_FORK_VERSION"
                         $"{f}_FORK_EPOCH"
+                // An awaited fork's epoch may differ or be missing. Its version may be missing,
+                // but a version the node reports must be the pinned one.
+                for f, _ in awaited do
+                    $"{f}_FORK_EPOCH"
+
+                    if not (fromNode.ContainsKey $"{f}_FORK_VERSION") then
+                        $"{f}_FORK_VERSION"
             ]
+
+        let awaitedEpochKeys = awaited |> List.map (fun (f, _) -> $"{f}_FORK_EPOCH")
 
         let mustMatch =
             [
@@ -432,6 +476,7 @@ module ChainSpec =
             [
                 for KeyValue(k, pv) in pinned do
                     match fromNode.TryFind k with
+                    | Some _ when List.contains k awaitedEpochKeys -> ()
                     | Some nv when normalize nv <> normalize pv -> $"{k}: pinned {pv}, beacon node {nv}"
                     | None when List.contains k mustMatch -> $"{k}: pinned {pv}, beacon node does not report it"
                     | _ -> ()
@@ -440,7 +485,49 @@ module ChainSpec =
                         $"{k}: reported by the beacon node but not in the pinned config"
             ]
 
-        if errors.IsEmpty then Ok() else Error(String.Join("; ", errors))
+        let tooLate =
+            match at with
+            | ValueSome _ when not errors.IsEmpty ->
+                [
+                    for f, epoch in behind do
+                        if not (List.contains (f, epoch) awaited) then
+                            $"a node that does not schedule {f} passes only before epoch {(if epoch > 0UL then epoch - 1UL else 0UL)}"
+                ]
+            | _ -> []
+
+        if errors.IsEmpty then Ok awaited else Error(String.Join("; ", errors @ tooLate))
+
+    /// Every key in the pinned config that the beacon node also reports must have the same value.
+    /// The fork schedule keys must be present on both sides, except a fork that one side does
+    /// not list and the other lists as not scheduled (epoch 2^64 - 1): a built-in config written
+    /// before a fork was named still matches a node that knows the fork.
+    let checkPinned (pinned: Map<string, string>) (fromNode: Map<string, string>) : Result<unit, string> =
+        checkPins ValueNone pinned fromNode |> Result.map ignore
+
+    /// checkPinned for a node asked at epoch `at`, with one more exception, so nodes and VC can
+    /// be upgraded one at a time ahead of a fork: a fork the pin schedules at epoch F that the
+    /// node does not list, or lists as not scheduled, passes while `at` < F - 1. Such a node
+    /// serves the epochs before F as every other node does. The duties of epoch F are fetched
+    /// from the start of epoch F - 1, so from the check for epoch F - 1 on the node must report
+    /// the pinned epoch (that check does not hold the first fetch, see Runner's checkSpecs). A
+    /// version the node reports must be the pinned one at any time, and a
+    /// node that schedules the fork at another epoch never passes.
+    let checkPinnedAt
+        (at: Epoch)
+        (pinned: Map<string, string>)
+        (fromNode: Map<string, string>)
+        : Result<PinMatch, string> =
+        checkPins (ValueSome at) pinned fromNode
+        |> Result.map (fun awaited ->
+            {
+                Values =
+                    (fromNode, awaited)
+                    ||> List.fold (fun m (f, _) ->
+                        m
+                            .Add($"{f}_FORK_EPOCH", pinned[$"{f}_FORK_EPOCH"])
+                            .Add($"{f}_FORK_VERSION", pinned[$"{f}_FORK_VERSION"]))
+                Awaited = awaited
+            })
 
 /// What ties the slot clock and the signing domains to one chain: genesis time, genesis
 /// validators root, slot duration and slots per epoch. A node with an earlier genesis or a

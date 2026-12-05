@@ -31,23 +31,32 @@ let private otherRoot = Root.Of(Array.create 32 0x5Auy)
 
 let private joined (lines: Collections.Concurrent.ConcurrentQueue<string>) = String.Join("\n", lines)
 
-/// A VC config over `count` nodes bn0.test, bn1.test, ... with the local keys 0 to 3.
-let private configFor (dir: string) (count: int) (threshold: int) (chain: string) =
+/// A VC config over `count` nodes bn0.test, bn1.test, ... with the local keys 0 to 3, and the
+/// Gloas module when `gloas`.
+let private configWith (gloas: bool) (dir: string) (count: int) (threshold: int) (chain: string) =
     let urls = String.Join(", ", [ for i in 0 .. count - 1 -> $"\"http://bn{i}.test\"" ])
+    let gloasSection = if gloas then """, "gloas": { }""" else ""
 
     let text =
         $"""{{ "beacon_nodes": [{urls}], "attestation_consensus_threshold": {threshold}, {chain}, "data_dir": "data",
              "use_events": false, "allow_start_without_history": ["all"],
-             "modules": {{ "local": {{ "keystores": [ {{ "path": "keys", "password_file": "password.txt" }} ], "reload_interval_seconds": 0 }} }} }}"""
+             "modules": {{ "local": {{ "keystores": [ {{ "path": "keys", "password_file": "password.txt" }} ], "reload_interval_seconds": 0 }}{gloasSection} }} }}"""
 
-    let modules = [ LocalModule.create () ]
+    let modules =
+        [
+            LocalModule.create ()
+            if gloas then
+                Eplix.Gloas.GloasModule.create ()
+        ]
 
     match
-        Config.parse text dir [ "local" ]
+        Config.parse text dir (modules |> List.map (fun m -> m.Name))
         |> Result.bind (fun c -> Runner.configure c modules dir |> Result.map (fun () -> c))
     with
     | Error es -> failtestf "%A" es
     | Ok config -> config, modules
+
+let private configFor = configWith false
 
 let private chainFile = "\"chain_config\": \"chain.yaml\""
 
@@ -321,6 +330,117 @@ let tests =
                     match r with
                     | Ok() -> failtest "1 of 3 on the pin must not start"
                     | Error e -> Expect.stringContains e "too few beacon nodes" "names the reason"
+                })
+
+            testT "on hoodi with the Gloas module, a node that does not schedule Gloas yet starts until F-1" (fun () ->
+                task {
+                    let hoodi = (Networks.anchor "hoodi").Value
+                    let pinned = (ChainSource.Network "hoodi").Pinned
+                    let forkEpoch = UInt64.Parse pinned["GLOAS_FORK_EPOCH"]
+                    let farFuture = string UInt64.MaxValue
+
+                    // Starts the VC with one node that reports `gloasEpoch` and `genesisTime`, at
+                    // `epoch` (after Fulu, so the Electra check passes). Returns the run's
+                    // result, whether the node is in use, the Gloas version of the VC's own
+                    // schedule at the pinned fork epoch (if Gloas is active there), and the log.
+                    let startAt (genesisTime: uint64) (gloasEpoch: string) (epoch: Epoch) =
+                        task {
+                            let time =
+                                FakeTimeProvider(
+                                    DateTimeOffset.FromUnixTimeSeconds(int64 hoodi.GenesisTime)
+                                    + TimeSpan.FromSeconds(float epoch * 384.0 + 0.5)
+                                )
+
+                            let n = new FakeBeaconNode(hoodi.GenesisTime, 12, 32, "mainnet")
+                            n.GenesisValidatorsRoot <- hoodi.GenesisValidatorsRoot
+                            n.GenesisForkVersion <- pinned["GENESIS_FORK_VERSION"]
+                            n.ReportedGenesisTime <- genesisTime
+                            n.SpecOverride <- pinned |> Map.add "GLOAS_FORK_EPOCH" gloasEpoch |> Map.toList
+                            let dir = localVcDir (configYaml secondsPerSlot slotsPerEpoch)
+                            let config, modules = configWith true dir 1 1 "\"network\": \"hoodi\""
+                            let log, lines = Log.memory ()
+
+                            let opts =
+                                {
+                                    Config = config
+                                    Modules = modules
+                                    Http = new HttpClient(new HostRouter([ n ]), true)
+                                    Time = time
+                                    Log = log
+                                    OnSlotDone = ignore
+                                    OnReady = fun _ _ -> ()
+                                }
+
+                            use cts = new CancellationTokenSource(TimeSpan.FromSeconds 30.0)
+                            let mutable inUse = false
+                            let mutable gloasVersion = ValueNone
+
+                            let! r =
+                                Runner.runWith opts cts.Token (fun core _ ->
+                                    task {
+                                        inUse <- core.Nodes.InUse core.Nodes.Nodes.Head
+
+                                        if
+                                            core.Spec.IsGloasAt forkEpoch
+                                            && not (core.Spec.IsGloasAt(forkEpoch - 1UL))
+                                        then
+                                            gloasVersion <- ValueSome (core.Spec.ForkAt forkEpoch).Version
+
+                                        return Ok()
+                                    })
+
+                            return r, inUse, gloasVersion, lines
+                        }
+
+                    let start = startAt hoodi.GenesisTime
+
+                    let pinnedVersion = ForkVersion.TryParse pinned["GLOAS_FORK_VERSION"] |> ValueOption.get
+
+                    let warned (lines: Collections.Concurrent.ConcurrentQueue<string>) =
+                        lines
+                        |> Seq.filter (fun l ->
+                            l.StartsWith "WARN" && l.Contains $"does not schedule GLOAS_FORK_EPOCH {forkEpoch}")
+                        |> Seq.length
+
+                    // Today's Hoodi nodes: Gloas known, not scheduled. The VC runs on the pinned
+                    // schedule, not the node's: Gloas from the pinned epoch, with the pinned version.
+                    let! r, inUse, version, lines = start farFuture (forkEpoch - 600UL)
+                    Expect.isOk r $"started before F-1 on a node without Gloas; log: {joined lines}"
+                    Expect.isTrue inUse "the node is in use"
+                    Expect.equal (warned lines) 1 $"one warning; log: {joined lines}"
+                    Expect.equal version (ValueSome pinnedVersion) "the VC's schedule has Gloas at the pinned epoch"
+                    // An upgraded node.
+                    let! r, inUse, version, lines = start (string forkEpoch) (forkEpoch - 600UL)
+                    Expect.isOk r $"started on a node that schedules Gloas; log: {joined lines}"
+                    Expect.isTrue inUse "the node is in use"
+                    Expect.equal (warned lines) 0 "no warning"
+                    Expect.equal version (ValueSome pinnedVersion) "the same schedule on an upgraded node"
+                    // A genesis time no date holds: the node is left out with a reason, and the
+                    // start does not throw.
+                    let! r, _, _, lines = startAt (1UL <<< 62) farFuture (forkEpoch - 600UL)
+
+                    match r with
+                    | Ok() -> failtest $"a node with such a genesis time must not start; log: {joined lines}"
+                    | Error e -> Expect.stringContains e "too few beacon nodes" "names the reason"
+
+                    Expect.isTrue
+                        (lines
+                         |> Seq.exists (fun l ->
+                             l.StartsWith "ERROR" && l.Contains $"genesis_time {1UL <<< 62} is not a date"))
+                        $"the node's reason names the genesis time; log: {joined lines}"
+                    // From F-1 on a node without Gloas serves no duties of F: refused.
+                    let! r, _, _, lines = start farFuture (forkEpoch - 1UL)
+
+                    match r with
+                    | Ok() -> failtest $"a node without Gloas at F-1 must not start; log: {joined lines}"
+                    | Error e -> Expect.stringContains e "too few beacon nodes" "names the reason"
+
+                    Expect.isTrue
+                        (lines |> Seq.exists (fun l -> l.StartsWith "ERROR" && l.Contains "GLOAS_FORK_EPOCH"))
+                        $"the node's reason names Gloas; log: {joined lines}"
+                    // Another scheduled epoch is another chain at any time.
+                    let! r, _, _, _ = start (string (forkEpoch + 4UL)) (forkEpoch - 600UL)
+                    Expect.isError r "a node with another Gloas epoch must not start"
                 })
 
             testT "the data dir keeps the first start's anchor and checks it at every start" (fun () ->
