@@ -52,6 +52,7 @@ let private known =
                     "deneb", "0x50000910", 0UL
                     "electra", "0x60000910", 2048UL
                     "fulu", "0x70000910", 50688UL
+                    "gloas", "0x80000910", 143616UL
                 ]
             ChainId = "560048"
             Contract = "0x00000000219ab540356cbb839cbe05303d7705fa"
@@ -218,27 +219,34 @@ let tests =
             }
 
             test "a fork one side does not list passes only while the other side has it unscheduled" {
-                let hoodi = pinnedOf "hoodi"
                 let farFuture = string UInt64.MaxValue
-                let withGloas epoch = hoodi.Add("GLOAS_FORK_VERSION", "0x80000910").Add("GLOAS_FORK_EPOCH", epoch)
-                Expect.isOk (ChainSpec.checkPinned hoodi (withGloas farFuture)) "a node that knows Gloas, not scheduled"
-                Expect.isError (ChainSpec.checkPinned hoodi (withGloas "60000")) "a node with Gloas scheduled"
                 let mainnet = pinnedOf "mainnet"
-                let older = mainnet.Remove("GLOAS_FORK_VERSION").Remove("GLOAS_FORK_EPOCH")
+                // A pin written before Gloas had a name: mainnet's without its Gloas keys.
+                let before = mainnet.Remove("GLOAS_FORK_VERSION").Remove("GLOAS_FORK_EPOCH")
+                let withGloas epoch = before.Add("GLOAS_FORK_VERSION", "0x07000000").Add("GLOAS_FORK_EPOCH", epoch)
 
                 Expect.isOk
-                    (ChainSpec.checkPinned mainnet older)
+                    (ChainSpec.checkPinned before (withGloas farFuture))
+                    "a node that knows Gloas, not scheduled"
+
+                Expect.isError (ChainSpec.checkPinned before (withGloas "500000")) "a node with Gloas scheduled"
+
+                Expect.isOk
+                    (ChainSpec.checkPinned mainnet before)
                     "a node that does not know Gloas, unscheduled in the pin"
 
-                let sepolia = pinnedOf "sepolia"
+                // Hoodi and Sepolia schedule Gloas: a node without it, or with it unscheduled
+                // (a release from before the fork got its epoch), fails.
+                for name in [ "hoodi"; "sepolia" ] do
+                    let pin = pinnedOf name
 
-                Expect.isError
-                    (ChainSpec.checkPinned sepolia (sepolia.Remove("GLOAS_FORK_VERSION").Remove("GLOAS_FORK_EPOCH")))
-                    "Sepolia schedules Gloas: a node without it fails"
+                    Expect.isError
+                        (ChainSpec.checkPinned pin (pin.Remove("GLOAS_FORK_VERSION").Remove("GLOAS_FORK_EPOCH")))
+                        $"{name} schedules Gloas: a node without it fails"
 
-                Expect.isError
-                    (ChainSpec.checkPinned sepolia (sepolia.Add("GLOAS_FORK_EPOCH", farFuture)))
-                    "Gloas scheduled in the pin, not on the node"
+                    Expect.isError
+                        (ChainSpec.checkPinned pin (pin.Add("GLOAS_FORK_EPOCH", farFuture)))
+                        $"{name}: Gloas scheduled in the pin, not on the node"
             }
 
             test "config: network or chain_config, not both, not neither, known names only" {

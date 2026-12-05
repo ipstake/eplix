@@ -3,8 +3,10 @@
 /// name, preset, genesis, fork schedule, slot time and deposit contract. The start-up check
 /// compares them with every beacon node's spec, as it does a file. Sources, read
 /// 2026-10-27: mainnet from ethereum/consensus-specs configs/mainnet.yaml, Hoodi and Sepolia
-/// from eth-clients/hoodi and eth-clients/sepolia metadata/config.yaml. A value here changes
-/// only with a new fork schedule, and then in a release.
+/// from eth-clients/hoodi and eth-clients/sepolia metadata/config.yaml. Hoodi read again
+/// 2026-11-30 at eth-clients/hoodi 615af5e5, which schedules Gloas at epoch 143616
+/// (2026-12-15 19:12:24 UTC). A value here changes only with a new fork schedule, and then in
+/// a release.
 module Eplix.Networks
 
 let private mainnet =
@@ -52,6 +54,8 @@ ELECTRA_FORK_VERSION: 0x60000910
 ELECTRA_FORK_EPOCH: 2048
 FULU_FORK_VERSION: 0x70000910
 FULU_FORK_EPOCH: 50688
+GLOAS_FORK_VERSION: 0x80000910
+GLOAS_FORK_EPOCH: 143616
 SECONDS_PER_SLOT: 12
 SLOT_DURATION_MS: 12000
 DEPOSIT_CHAIN_ID: 560048
