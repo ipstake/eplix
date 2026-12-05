@@ -1,7 +1,8 @@
 /// The Gloas duties: payload timeliness committee (PTC) votes, proposals
 /// through produceBlockV4 with the self-built envelope signed and published after the block, and
 /// proposer preferences for the proposal slots in the lookahead. Written against consensus-specs
-/// v1.7.0-beta.4 (specs/gloas the same as master 065bcd5) and beacon-APIs master 79b9b05.
+/// v1.7.0-beta.4 (specs/gloas the same as master 065bcd5) and beacon-APIs master 79b9b05; the
+/// PTC duties of the fork epoch follow beacon-APIs master cd011c6 (#671, #685).
 namespace Eplix.Gloas
 
 open System
@@ -102,6 +103,11 @@ type GloasDuties(core: CoreServices, settings: Settings) =
     /// the fetch (a doppelganger pass, an import) needs them fetched again, or it has no PTC duties in the next epoch.
     let ptcVersion = Dictionary<Epoch, int64>()
     let staleEpochs = HashSet<Epoch>()
+    /// The clock's slot of the last failed PTC duties fetch per epoch: one try per slot, except
+    /// the fork epoch's fetch at a slot start (forkPtcTries).
+    let ptcFailedAt = Dictionary<Epoch, Slot>()
+    // One PTC duties fetch at a time: the epoch preparation and the slot start both ask.
+    let ptcGate = new SemaphoreSlim(1, 1)
     let available = Dictionary<Slot, TaskCompletionSource>()
     let preferencesSent = HashSet<struct (Slot * Root)>()
     let missingFeeRecipient = HashSet<PubKey>()
@@ -110,9 +116,50 @@ type GloasDuties(core: CoreServices, settings: Settings) =
     // not make two runs sign the same preferences.
     let prepareGate = new SemaphoreSlim(1, 1)
 
+    /// Tries of the fork epoch's PTC duties fetch that a slot start makes within its slot, and
+    /// the pause before the second try. Each later pause is twice the one before: the tries
+    /// come 0.25, 0.75, 1.75, 3.75 and 7.75 s after the first.
+    let forkPtcTries = 6
+
+    let forkPtcPause = TimeSpan.FromMilliseconds 250.0
+
     let note e = events.Enqueue e
 
+    /// Runs `work` with `g` held. The gate is released once, and only when the wait got it: a
+    /// wait that was cancelled or failed releases nothing.
+    let holding (g: SemaphoreSlim) (ct: CancellationToken) (work: unit -> Task<unit>) =
+        task {
+            let taken = ref false
+
+            try
+                do! g.WaitAsync ct
+                taken.Value <- true
+                do! work ()
+            finally
+                if taken.Value then
+                    taken.Value <- false
+                    g.Release() |> ignore
+        }
+
     let gloasAt (epoch: Epoch) = spec.IsGloasAt epoch
+
+    /// GLOAS_FORK_EPOCH.
+    let forkEpoch =
+        match spec.Forks |> Array.tryFind (fun f -> f.Name = Gloas) with
+        | Some f -> ValueSome f.Epoch
+        | None -> ValueNone
+
+    let isForkEpoch (epoch: Epoch) = forkEpoch = ValueSome epoch
+
+    /// Whether a node serves the PTC duties of `epoch` now. The PTC of the fork epoch is computed
+    /// at the fork, so its duties do not exist before the fork epoch starts (beacon-APIs
+    /// duties/ptc.yaml); every later epoch's are served an epoch ahead.
+    let ptcServed (epoch: Epoch) =
+        gloasAt epoch
+        && (not (isForkEpoch epoch)
+            || match clock.CurrentSlot with
+               | ValueSome s -> spec.EpochOf s >= epoch
+               | ValueNone -> false)
 
     let activeKey (key: PubKey) =
         match registry.TryGet key with
@@ -180,11 +227,74 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                     lock gate (fun () ->
                         ptcDuties[epoch] <- d
                         ptcVersion[epoch] <- version
-                        staleEpochs.Remove epoch |> ignore)
+                        staleEpochs.Remove epoch |> ignore
+                        ptcFailedAt.Remove epoch |> ignore)
 
                     if d.Data.Length > 0 then
                         log.Debug $"epoch {epoch}: {d.Data.Length} PTC duties"
-                | Error e -> log.Warn $"epoch {epoch}: PTC duties failed: {e.Describe}"
+                | Error e ->
+                    lock gate (fun () -> ptcFailedAt[epoch] <- defaultValueArg clock.CurrentSlot 0UL)
+                    log.Warn $"epoch {epoch}: PTC duties failed: {e.Describe}"
+        }
+
+    /// Fetches the PTC duties of `epoch` when a node serves them and they are missing, stale
+    /// (a new dependent root) or from before a key change. After a failed fetch the next try is
+    /// in the next slot, unless `again`.
+    let ensurePtc (epoch: Epoch) (again: bool) (ct: CancellationToken) =
+        task {
+            if ptcServed epoch then
+                do!
+                    holding ptcGate ct (fun () ->
+                        task {
+                            let version = registry.Version
+                            let now = defaultValueArg clock.CurrentSlot 0UL
+
+                            let need =
+                                lock gate (fun () ->
+                                    let failedNow =
+                                        match ptcFailedAt.TryGetValue epoch with
+                                        | true, s -> s = now
+                                        | _ -> false
+
+                                    (again || not failedNow)
+                                    && (not (ptcDuties.ContainsKey epoch)
+                                        || staleEpochs.Contains epoch
+                                        || (match ptcVersion.TryGetValue epoch with
+                                            | true, v -> v <> version
+                                            | _ -> true)))
+
+                            if need then
+                                do! fetchPtc epoch ct
+                        })
+        }
+
+    /// The latest time the PTC vote of a slot starts: 5% of the slot before
+    /// PAYLOAD_ATTESTATION_DUE_BPS, so the vote is out by the due time.
+    let voteLatest (slot: Slot) =
+        clock.SlotStart slot
+        + spec.Bps(if spec.PayloadAttestationDueBps > 500UL then spec.PayloadAttestationDueBps - 500UL else 0UL)
+
+    /// The fetch a slot start makes when the duties of the slot's epoch are missing. The fork
+    /// epoch's duties exist only from the fork on, so a node whose clock is a little behind the
+    /// VC's still answers 400 at the start of the fork slot. One try per slot would lose the
+    /// seats of that slot: the fork epoch gets up to forkPtcTries, the last before `voteLatest`.
+    /// Every other epoch's duties were asked for an epoch ahead and get one try.
+    let ensurePtcAtSlot (slot: Slot) (ct: CancellationToken) =
+        task {
+            let epoch = spec.EpochOf slot
+            do! ensurePtc epoch false ct
+
+            if isForkEpoch epoch then
+                let missing () = lock gate (fun () -> not (ptcDuties.ContainsKey epoch))
+                let latest = voteLatest slot
+                let mutable pause = forkPtcPause
+                let mutable tries = 1
+
+                while missing () && tries < forkPtcTries && clock.Now + pause < latest do
+                    do! clock.WaitUntil(clock.Now + pause, ct)
+                    pause <- pause + pause
+                    tries <- tries + 1
+                    do! ensurePtc epoch true ct
         }
 
     /// The PTC seats of this VC's active keys at a slot.
@@ -195,20 +305,27 @@ type GloasDuties(core: CoreServices, settings: Settings) =
             | _ -> [||])
         |> Array.filter (fun d -> activeKey d.PubKey)
 
-    let payloadAttest (slot: Slot) (ct: CancellationToken) =
+    /// `duties`: a fetch of the slot's PTC duties still running, or a completed task.
+    let payloadAttest (slot: Slot) (duties: Task) (ct: CancellationToken) =
         task {
             // Vote once the node has the envelope and blobs (execution_payload_available), and no
             // later than 5% of the slot before PAYLOAD_ATTESTATION_DUE_BPS, so the vote is out by
             // then. The duties are read after the wait: those of an epoch's first slot may still be
             // in flight at the slot start.
-            let latest =
-                clock.SlotStart slot
-                + spec.Bps(if spec.PayloadAttestationDueBps > 500UL then spec.PayloadAttestationDueBps - 500UL else 0UL)
+            let latest = voteLatest slot
 
             use cts = CancellationTokenSource.CreateLinkedTokenSource ct
             let! _ = Task.WhenAny((availableSignal slot).Task, clock.WaitUntil(latest, cts.Token))
             cts.Cancel()
             ct.ThrowIfCancellationRequested()
+            // The fork epoch's duties are fetched from the slot start on. A payload that is
+            // there before they are must not cost the vote: wait for them, to `latest` at most.
+            if not duties.IsCompleted then
+                use fetchCts = CancellationTokenSource.CreateLinkedTokenSource ct
+                let! _ = Task.WhenAny(duties, clock.WaitUntil(latest, fetchCts.Token))
+                fetchCts.Cancel()
+                ct.ThrowIfCancellationRequested()
+
             let mine = ptcAt slot
 
             if mine.Length > 0 then
@@ -706,33 +823,33 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                     lock gate (fun () ->
                         let check e (root: Root) =
                             match ptcDuties.TryGetValue e with
-                            | true, d when d.Data.Length > 0 && d.DependentRoot <> root ->
+                            // Also an answer with no duty: a reorg may give a key of this VC
+                            // a seat. Not the entry stored while no key was active (no root).
+                            | true, d when d.DependentRoot <> Root.Zero && d.DependentRoot <> root ->
                                 if staleEpochs.Add e then
                                     log.Info $"epoch {e}: dependent root changed; PTC duties will be fetched again"
                             | _ -> ()
+                        // beacon-APIs duties/ptc.yaml. After the fork epoch the root of an epoch's
+                        // duties is current_epoch_dependent_root of a head event in that epoch
+                        // and next_epoch_dependent_root of one in the epoch before. The fork
+                        // epoch's root is the last block before the fork: next_epoch_dependent_root
+                        // of a head event in the fork epoch itself. Before the fork there are no
+                        // duties to check.
+                        if isForkEpoch epoch then
+                            check epoch ev.CurrentDutyDependentRoot
+                        else
+                            check epoch ev.PreviousDutyDependentRoot
 
-                        check epoch ev.PreviousDutyDependentRoot
-                        check (epoch + 1UL) ev.CurrentDutyDependentRoot)
+                        if not (isForkEpoch (epoch + 1UL)) then
+                            check (epoch + 1UL) ev.CurrentDutyDependentRoot)
             PrepareEpochs =
                 fun view epoch ct ->
-                    task {
-                        do! prepareGate.WaitAsync ct
-
-                        try
-                            let version = registry.Version
-
+                    holding prepareGate ct (fun () ->
+                        task {
                             for e in [ epoch; epoch + 1UL ] do
                                 if gloasAt e then
-                                    let need =
-                                        lock gate (fun () ->
-                                            not (ptcDuties.ContainsKey e)
-                                            || staleEpochs.Contains e
-                                            || (match ptcVersion.TryGetValue e with
-                                                | true, v -> v <> version
-                                                | _ -> true))
-
-                                    if need then
-                                        do! fetchPtc e ct
+                                    // Not the fork epoch's during the epoch before: no node has them yet.
+                                    do! ensurePtc e false ct
 
                                     if settings.ProposerPreferences then
                                         do! sendPreferences view e ct
@@ -743,17 +860,34 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         ptcDuties.Remove old |> ignore
                                         ptcVersion.Remove old |> ignore
 
+                                for old in List.ofSeq ptcFailedAt.Keys do
+                                    if old + 2UL < epoch then
+                                        ptcFailedAt.Remove old |> ignore
+
                                 for s in List.ofSeq available.Keys do
                                     if spec.EpochOf s + 2UL < epoch then
                                         available.Remove s |> ignore
 
                                 preferencesSent.RemoveWhere(fun struct (s, _) -> spec.EpochOf s + 2UL < epoch)
                                 |> ignore)
-                        finally
-                            prepareGate.Release() |> ignore
-                    }
+                        })
+                    :> Task
             RunSlot =
                 fun _ slot ct ->
-                    if gloasAt (spec.EpochOf slot) then payloadAttest slot ct :> Task else Task.CompletedTask
+                    let epoch = spec.EpochOf slot
+
+                    if gloasAt epoch then
+                        // Duties not there at the slot start: the fork epoch's, which no node
+                        // serves earlier, or a VC that just started. Fetched now, so a seat in
+                        // this slot is known before the vote.
+                        let duties: Task =
+                            if lock gate (fun () -> not (ptcDuties.ContainsKey epoch)) then
+                                ensurePtcAtSlot slot ct :> Task
+                            else
+                                Task.CompletedTask
+
+                        payloadAttest slot duties ct :> Task
+                    else
+                        Task.CompletedTask
             Propose = fun _ d ct -> if gloasAt (spec.EpochOf d.Slot) then ValueSome(propose d ct) else ValueNone
         }

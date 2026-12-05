@@ -1848,7 +1848,10 @@ type DutyScheduler
                     do! f ()
                 with
                 | :? OperationCanceledException -> ()
-                | e -> log.Error $"{what}: {e.Message}"
+                | e ->
+                    log.Error $"{what}: {e.Message}"
+                    // Where it came from: the message alone does not name the call.
+                    log.Debug $"{what}: {e}"
             }
 
         inFlight.Add t

@@ -401,6 +401,12 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
     /// the current and the next epoch (sync duties allow more; the VC never needs more).
     member val StrictDutyEpochs = false with get, set
 
+    /// PTC duties of the Gloas fork epoch as nodes served them before beacon-APIs #671: also
+    /// before the fork, with the dependent root of the general rule. Default: the rule of
+    /// duties/ptc.yaml since #671 (400 before the fork when NodeNow is set, and the root that
+    /// head events in the fork epoch name as next_epoch_dependent_root).
+    member val PtcForkEpochBefore671 = false with get, set
+
     /// The duty requests refused by StrictDutyEpochs: (kind, epoch asked, node epoch).
     member val RefusedDuties = ConcurrentQueue<string * Epoch * Epoch>() with get
 
@@ -815,26 +821,59 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                         let wanted =
                             use d = JsonDocument.Parse body
                             set [ for x in d.RootElement.EnumerateArray() -> UInt64.Parse(x.GetString()) ]
+                        // duties/ptc.yaml: the PTC of the fork epoch is computed at the fork, so
+                        // its duties do not exist earlier, and their root is the last block before
+                        // the fork: next_epoch_dependent_root of a head event in the fork epoch.
+                        let forkEpoch = epoch = this.GloasEpoch && not this.PtcForkEpochBefore671
 
-                        return
-                            json HttpStatusCode.OK (fun w ->
-                                w.WriteStartObject()
-                                w.WriteString("dependent_root", (this.DependentRoot epoch).Hex)
-                                w.WriteBoolean("execution_optimistic", this.Sync.IsOptimistic || this.OptimisticDuties)
-                                w.WriteStartArray "data"
+                        let beforeFork =
+                            match this.NodeNow with
+                            | Some now when forkEpoch ->
+                                let seconds =
+                                    (now () - DateTimeOffset.FromUnixTimeSeconds(int64 genesisTime)).TotalSeconds
 
-                                for KeyValue(slot, indices) in ptcSlots do
-                                    if slot / spe = epoch then
-                                        for i in indices do
-                                            if wanted.Contains i then
-                                                w.WriteStartObject()
-                                                w.WriteString("pubkey", validators[int i].PubKey.Hex)
-                                                writeU64 w "validator_index" i
-                                                writeU64 w "slot" slot
-                                                w.WriteEndObject()
+                                uint64 (max 0.0 (Math.Floor(seconds / float secondsPerSlot))) / spe < epoch
+                            | _ -> false
 
-                                w.WriteEndArray()
-                                w.WriteEndObject())
+                        if beforeFork then
+                            return
+                                json HttpStatusCode.BadRequest (fun w ->
+                                    w.WriteStartObject()
+                                    w.WriteNumber("code", 400)
+
+                                    w.WriteString(
+                                        "message",
+                                        "PTC duties of the fork epoch are not available before the fork"
+                                    )
+
+                                    w.WriteEndObject())
+                        else
+                            let root = this.DependentRoot(if forkEpoch then epoch + 1UL else epoch)
+
+                            return
+                                json HttpStatusCode.OK (fun w ->
+                                    w.WriteStartObject()
+                                    w.WriteString("dependent_root", root.Hex)
+
+                                    w.WriteBoolean(
+                                        "execution_optimistic",
+                                        this.Sync.IsOptimistic || this.OptimisticDuties
+                                    )
+
+                                    w.WriteStartArray "data"
+
+                                    for KeyValue(slot, indices) in ptcSlots do
+                                        if slot / spe = epoch then
+                                            for i in indices do
+                                                if wanted.Contains i then
+                                                    w.WriteStartObject()
+                                                    w.WriteString("pubkey", validators[int i].PubKey.Hex)
+                                                    writeU64 w "validator_index" i
+                                                    writeU64 w "slot" slot
+                                                    w.WriteEndObject()
+
+                                    w.WriteEndArray()
+                                    w.WriteEndObject())
                     | "GET", [| "eth"; "v1"; "validator"; "payload_attestation_data" |] ->
                         let slot = UInt64.Parse(queryValue "slot")
 
