@@ -249,6 +249,53 @@ let tests =
                         $"{name}: Gloas scheduled in the pin, not on the node"
             }
 
+            test "checkPinnedAt: a node without the pinned fork passes until the epoch before it" {
+                let farFuture = string UInt64.MaxValue
+                let pin = pinnedOf "hoodi"
+                let f = UInt64.Parse pin["GLOAS_FORK_EPOCH"]
+                let unscheduled = pin.Add("GLOAS_FORK_EPOCH", farFuture)
+                let absent = pin.Remove("GLOAS_FORK_VERSION").Remove("GLOAS_FORK_EPOCH")
+
+                for what, node in [ "unscheduled", unscheduled; "not listed", absent ] do
+                    for at in [ 0UL; f - 600UL; f - 2UL ] do
+                        match ChainSpec.checkPinnedAt at pin node with
+                        | Error e -> failtestf "%s at epoch %d: %s" what at e
+                        | Ok m ->
+                            Expect.equal m.Awaited [ "GLOAS", f ] $"{what} at {at}: awaited, for the warning"
+                            Expect.equal m.Values["GLOAS_FORK_EPOCH"] pin["GLOAS_FORK_EPOCH"] "runs on the pinned epoch"
+                            Expect.equal m.Values["GLOAS_FORK_VERSION"] pin["GLOAS_FORK_VERSION"] "and version"
+                    // From F-1 on, the duties of F are fetched: refused.
+                    for at in [ f - 1UL; f; f + 10UL ] do
+                        match ChainSpec.checkPinnedAt at pin node with
+                        | Ok _ -> failtestf "%s at epoch %d must fail" what at
+                        | Error e ->
+                            Expect.stringContains e "GLOAS_FORK_EPOCH" $"{what} at {at}: names the key"
+                            Expect.stringContains e $"passes only before epoch {f - 1UL}" "names the cut-off"
+
+                match ChainSpec.checkPinnedAt (f - 600UL) pin pin with
+                | Ok m -> Expect.isEmpty m.Awaited "a node that schedules the fork awaits nothing"
+                | Error e -> failtest e
+
+                Expect.isError
+                    (ChainSpec.checkPinnedAt (f - 600UL) pin (pin.Add("GLOAS_FORK_EPOCH", string (f + 4UL))))
+                    "another scheduled epoch fails at any time"
+
+                Expect.isError
+                    (ChainSpec.checkPinnedAt (f - 600UL) pin (unscheduled.Add("GLOAS_FORK_VERSION", "0x90000910")))
+                    "another version fails, also unscheduled"
+
+                Expect.isError
+                    (ChainSpec.checkPinnedAt (f - 600UL) pin (unscheduled.Add("FULU_FORK_EPOCH", "1")))
+                    "the other pin rules still hold"
+
+                // A pin without the fork and a node that schedules it: no exception.
+                let mainnet = pinnedOf "mainnet"
+
+                Expect.isError
+                    (ChainSpec.checkPinnedAt 0UL mainnet (mainnet.Add("GLOAS_FORK_EPOCH", "500000")))
+                    "a node ahead of the pin fails"
+            }
+
             test "config: network or chain_config, not both, not neither, known names only" {
                 let parse (fields: string) =
                     Config.parse ("""{ "beacon_node": "http://a:1", "data_dir": "d" """ + fields + " }") "/base" []

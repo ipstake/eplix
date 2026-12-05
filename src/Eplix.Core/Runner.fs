@@ -159,6 +159,17 @@ module Runner =
 
     let private anchorOf (g: Genesis) (s: ChainSpec) = ChainAnchor.ofSpec g.GenesisTime g.GenesisValidatorsRoot s
 
+    /// What checkChain accepted: the node's genesis, the spec to run on, and the forks the
+    /// pinned config schedules that the node does not yet (ChainSpec.checkPinnedAt), with the
+    /// epoch the check was made for.
+    type ChainChecked =
+        {
+            Genesis: Genesis
+            Spec: ChainSpec
+            Awaited: (string * Epoch) list
+            Epoch: Epoch
+        }
+
     /// What the chain itself pins: the built-in network's anchor, or GENESIS_TIME and
     /// GENESIS_VALIDATORS_ROOT when a chain config file gives them.
     let chainPin (chain: ChainSource) (pinned: Map<string, string>) : Result<AnchorPin, string> =
@@ -247,24 +258,60 @@ module Runner =
             | _ -> Ok()
 
     /// Checks one node's genesis and spec against the pinned config and the pinned parts of
-    /// genesis and slot timing (startPin). An error is the node's fault.
+    /// genesis and slot timing (startPin). An error is the node's fault. `now` gives the epoch
+    /// for the pin check, from the node's own genesis and slot timing, which the check against
+    /// `pin` covers right after. A genesis time past the last date .NET holds is an error here:
+    /// a node may report any uint64, and no clock can be built on that one.
     let checkChain
         (what: string)
         (genesis: Genesis)
         (values: Map<string, string>)
         (pinned: Map<string, string>)
         (pin: AnchorPin)
-        =
-        match ChainSpec.checkPinned pinned values with
-        | Error e -> Error $"the chain spec of {what} differs from the pinned config: {e}"
-        | Ok() ->
+        (now: DateTimeOffset)
+        : Result<ChainChecked, string> =
+        let lastDate = uint64 (DateTimeOffset.MaxValue.ToUnixTimeSeconds())
+        let genesisIsDate = genesis.GenesisTime <= lastDate
+
+        let epoch =
             match ChainSpec.parse values with
+            | Ok s when genesisIsDate ->
+                let since = now - DateTimeOffset.FromUnixTimeSeconds(int64 genesis.GenesisTime)
+
+                if since <= TimeSpan.Zero then
+                    ValueSome 0UL
+                else
+                    ValueSome(uint64 (since.Ticks / s.SlotDuration.Ticks) / s.SlotsPerEpoch)
+            | _ -> ValueNone
+
+        let pinCheck =
+            match epoch with
+            | ValueSome e -> ChainSpec.checkPinnedAt e pinned values
+            // No slot timing, no epoch: the strict check, and the parse below names the cause.
+            | ValueNone ->
+                ChainSpec.checkPinned pinned values
+                |> Result.map (fun () -> ({ Values = values; Awaited = [] }: ChainSpec.PinMatch))
+
+        match pinCheck with
+        | _ when not genesisIsDate ->
+            Error
+                $"the genesis of {what} is refused: genesis_time {genesis.GenesisTime} is not a date (the largest is {lastDate})"
+        | Error e -> Error $"the chain spec of {what} differs from the pinned config: {e}"
+        | Ok m ->
+            match ChainSpec.parse m.Values with
             | Error e -> Error $"chain spec of {what}: {e}"
             | Ok spec when spec.Forks[0].Version <> genesis.GenesisForkVersion ->
                 Error $"{what}: genesis fork version differs between /genesis and /config/spec"
             | Ok spec ->
                 match AnchorPin.differences pin (anchorOf genesis spec) with
-                | [] -> Ok(genesis, spec)
+                | [] ->
+                    Ok
+                        {
+                            Genesis = genesis
+                            Spec = spec
+                            Awaited = m.Awaited
+                            Epoch = defaultValueArg epoch 0UL
+                        }
                 | diffs ->
                     Error $"""the genesis or slot timing of {what} differs from the pin: {String.Join("; ", diffs)}"""
 
@@ -281,7 +328,7 @@ module Runner =
             let what = beacon.BaseUri.GetLeftPart(UriPartial.Authority)
             let! genesis = retryUntilOk opts.Log opts.Time $"{what} genesis" (fun () -> beacon.Genesis ct) ct
             let! values = retryUntilOk opts.Log opts.Time $"{what} spec" (fun () -> beacon.Spec ct) ct
-            return checkChain what genesis values pinned pin
+            return checkChain what genesis values pinned pin (opts.Time.GetUtcNow())
         }
 
     /// A client per configured node, in config order. A node with its own CA gets its own
@@ -337,7 +384,19 @@ module Runner =
         (ct: CancellationToken)
         =
         task {
-            let checks = nodes.Nodes |> List.map (fun b -> b, chainInfo b pinned pin opts ct)
+            // A node that passes without a fork the pin schedules is noted, with a warning.
+            let checkOne (b: BeaconClient) =
+                task {
+                    let! r = chainInfo b pinned pin opts ct
+
+                    return
+                        r
+                        |> Result.map (fun c ->
+                            nodes.SetAwaitedForks(b, c.Awaited, c.Epoch)
+                            c.Genesis, c.Spec)
+                }
+
+            let checks = nodes.Nodes |> List.map (fun b -> b, checkOne b)
 
             let has (b: BeaconClient) (role: NodeRole) =
                 nodes.Roles
@@ -918,7 +977,18 @@ module Runner =
                                             // dropped, and the VC stops only when too few are left.
                                             let running = anchorOf genesis spec
 
-                                            let checkSpecs (ct: CancellationToken) =
+                                            // The check for epoch F - 1 of a fork at F does not hold that
+                                            // epoch's first slot: the scheduler waits for the epoch start work
+                                            // only until the slot starts, then fetches the duties of F - 1 and
+                                            // F. So a node that awaits the fork and answers this check late, or
+                                            // whose check waits for another node's answer, may still serve one
+                                            // fetch of the attester, proposer and sync duties of epoch F and
+                                            // the first attestation data of F - 1. All of those come from the
+                                            // state before the fork, which such a node shares with the rest of
+                                            // the chain until F. The check, or its no-answer rule, drops the
+                                            // node once the calls end (request_timeout_ms each), long before F
+                                            // with the default timeout.
+                                            let checkSpecs (epoch: Epoch) (ct: CancellationToken) =
                                                 task {
                                                     let specs = nodes.AskAll(fun b -> b.Spec ct)
                                                     let geneses = nodes.AskAll(fun b -> b.Genesis ct)
@@ -932,16 +1002,20 @@ module Runner =
                                                         if nodes.InUse b then
                                                             match r with
                                                             | Ok values ->
-                                                                match ChainSpec.checkPinned pinned values with
+                                                                match ChainSpec.checkPinnedAt epoch pinned values with
                                                                 | Error e ->
                                                                     nodes.Drop(
                                                                         b,
-                                                                        $"its chain spec changed while running and differs from the pinned config: {e}"
+                                                                        (if (nodes.AwaitedForks b).IsEmpty then
+                                                                             $"its chain spec changed while running and differs from the pinned config: {e}"
+                                                                         else
+                                                                             $"its chain spec differs from the pinned config: {e}")
                                                                     )
-                                                                | Ok() ->
+                                                                | Ok m ->
+                                                                    nodes.SetAwaitedForks(b, m.Awaited, epoch)
                                                                     // The start's checks that are not pins: the
                                                                     // domain types and the value bounds.
-                                                                    match ChainSpec.parse values, g with
+                                                                    match ChainSpec.parse m.Values, g with
                                                                     | Error e, _ ->
                                                                         nodes.Drop(
                                                                             b,
@@ -964,14 +1038,27 @@ module Runner =
                                                                             )
                                                                     | Ok _, Error e ->
                                                                         log.Debug $"{b.Name}: genesis: {e.Describe}"
-                                                            | Error e -> log.Debug $"{b.Name}: chain spec: {e.Describe}"
+                                                            | Error e ->
+                                                                // A node that passed without a pinned fork must
+                                                                // show the fork before it serves that fork's
+                                                                // epochs. No answer at the last check is no proof.
+                                                                match
+                                                                    nodes.AwaitedForks b
+                                                                    |> List.filter (fun (_, at) -> epoch + 1UL >= at)
+                                                                with
+                                                                | (fork, at) :: _ ->
+                                                                    nodes.Drop(
+                                                                        b,
+                                                                        $"it did not schedule {fork}_FORK_EPOCH {at} of the pinned config when last asked, and did not answer the check for epoch {epoch} ({e.Describe})"
+                                                                    )
+                                                                | [] -> log.Debug $"{b.Name}: chain spec: {e.Describe}"
                                                 }
 
                                             let onEpoch (epoch: Epoch) (ct: CancellationToken) : Task =
                                                 task {
                                                     // Versions of the block_data nodes for graffiti codes (mode all only): not awaited, so no duty waits for them.
                                                     graffiti.RefreshCodes(nodes, ct) |> ignore
-                                                    do! checkSpecs ct
+                                                    do! checkSpecs epoch ct
                                                     ct.ThrowIfCancellationRequested()
                                                     do! refresh ct
                                                     // One epoch's hooks at a time. While a hook of an
