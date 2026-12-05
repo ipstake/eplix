@@ -521,7 +521,7 @@ Status, read 2026-10-23 (the Hoodi bullet 2026-11-30):
 - builder-specs marks the pre-Gloas `getHeader`, `registerValidator` and `submitBlindedBlockV2` as deprecated (ethereum/builder-specs `fce64468`, PR #169, 2026-10-20).
 - mev-boost has an open PR "Gloas" (flashbots/mev-boost #914, updated 2026-10-21) that adds the three Gloas builder API endpoints and keeps mev-boost as a proxy between beacon node and relays. Not merged.
 
-What a proposer does under Gloas (consensus-specs `specs/gloas/validator.md`; builder-specs `specs/gloas/`; beacon-APIs master `79b9b05`):
+What a proposer does under Gloas (consensus-specs `specs/gloas/validator.md`; builder-specs `specs/gloas/`; beacon-APIs master `79b9b05`, and `cd011c6` for the PTC duties of the fork epoch):
 
 - Builders are in-protocol participants with their own registry and stake. They sign `ExecutionPayloadBid`s and, once their bid is in a block, release the `SignedExecutionPayloadEnvelope`.
 - The proposer picks one bid and puts it in the block body (`signed_execution_payload_bid`). Bids come from the `execution_payload_bid` gossip topic or from builders over the builder API. A self-build is a bid with `BUILDER_INDEX_SELF_BUILD`, value 0 and the infinity signature.
@@ -530,7 +530,7 @@ What a proposer does under Gloas (consensus-specs `specs/gloas/validator.md`; bu
 - Proposer preferences: each epoch the VC signs `ProposerPreferences` (fee recipient, target gas limit) for its proposal slots in the lookahead and submits them (`POST /eth/v1/validator/proposer_preferences`). Without them the node accepts no trustless bids for that slot. The VC starts one epoch before the Gloas fork, as the endpoint's notes ask. These replace `ValidatorRegistrationV1`.
 - Builder preferences, optional: per builder, `max_execution_payment`, sent in the epoch before the proposal through `POST /eth/v1/validator/builder_preferences`, authenticated by a `SignedBuilderRequestAuth`.
 - `BuilderRequestAuth` is out of protocol: up to 4096 bytes of data agreed with the builder (by default the builder URL's hostname) and the proposal slot, signed under `DOMAIN_BUILDER_REQUEST_AUTH` with the genesis fork version. It can be signed ahead, off the proposal path.
-- PTC: about 512 validators a slot (PTC_SIZE) vote on payload presence and blob availability. Duties from `POST /eth/v1/validator/duties/ptc/{epoch}`, data from `GET /eth/v1/validator/payload_attestation_data`, submission to `POST /eth/v1/beacon/pool/payload_attestations`.
+- PTC: about 512 validators a slot (PTC_SIZE) vote on payload presence and blob availability. Duties from `POST /eth/v1/validator/duties/ptc/{epoch}`, an epoch ahead. The fork epoch F is the exception (beacon-APIs #671 and #685, `duties/ptc.yaml` at `cd011c6`): its PTC is computed at the fork, so no node serves those duties earlier, and their dependent root is the last block before the fork, which head events in F name as `next_epoch_dependent_root`. The VC asks for them at the start of slot F*32 and, when a node still answers 400 because its clock is behind, up to five more times in that slot (after 0.25, 0.75, 1.75, 3.75 and 7.75 s, none later than 70% of the slot); a payload that is seen first waits for the answer. A new dependent root fetches an epoch's duties again, also when the first answer had no seat for the VC's keys. Data from `GET /eth/v1/validator/payload_attestation_data`, submission to `POST /eth/v1/beacon/pool/payload_attestations`.
 - `AttestationData.index` signals payload status (0 or 1). Two votes that differ only in index are a double vote under EIP-3076, which is right.
 
 ### 9.2 The builder module
@@ -743,7 +743,7 @@ GitHub, read 2026-10-23:
 - NethermindEth/LeanCIL at `9ff227d5`.
 - ethereum/consensus-specs master `065bcd5c` (`specs/gloas/validator.md`, `builder.md`).
 - ethereum/builder-specs main `fce64468` (`specs/gloas/builder.md`, `specs/gloas/validator.md`, PR #169).
-- ethereum/beacon-APIs master `79b9b05e` (`apis/validator/block.v4.yaml`, `duties/ptc.yaml`, `payload_attestation_data.yaml`, `proposer_preferences.yaml`, `builder_preferences.yaml`, `execution_payload_envelope.yaml`, `types/gloas/builder_entry.yaml`).
+- ethereum/beacon-APIs master `79b9b05e` (`apis/validator/block.v4.yaml`, `duties/ptc.yaml`, `payload_attestation_data.yaml`, `proposer_preferences.yaml`, `builder_preferences.yaml`, `execution_payload_envelope.yaml`, `types/gloas/builder_entry.yaml`), and master `cd011c6`, read 2026-11-30, for the fork epoch in `duties/ptc.yaml` (PRs #671 and #685).
 - ethereum/EIPs `EIPS/eip-7732.md` (Last Call, deadline 2026-11-01).
 - eth-clients/hoodi `2a7efb3c53` (Glamsterdam unscheduled) and `615af5e5` (scheduled at epoch 143616).
 - serenita-org/vero at `b89214b` (`src/providers/multi_beacon_node.py`, `docs/docs/reference/using_multiple_beacon_nodes.md`).
