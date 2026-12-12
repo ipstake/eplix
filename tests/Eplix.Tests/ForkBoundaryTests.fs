@@ -241,25 +241,85 @@ let private aggregatesAcrossTheFork (h: Harness) =
                 $"attestation of slot {x.Slot} under its target epoch's version"
     }
 
-/// PTC duties for G are fetched during G-1 (none before), the first Gloas slot's attestation goes
-/// out at the Gloas due time, and a PTC vote goes out in G*E.
-let private ptcLookahead (h: Harness) =
+/// PTC duties of the fork epoch G (beacon-APIs duties/ptc.yaml since #671): not asked before the
+/// fork, when no node has them; fetched at the start of slot G*E, so a seat in that slot is voted
+/// as soon as the payload is there; checked against next_epoch_dependent_root of head events in G.
+/// The duties of G+1 arrive during G under the general rule.
+let private ptcAtTheFork (h: Harness) =
     task {
         addValidators [ h.Node ] 8
         let e = h.Spec.SlotsPerEpoch
         let first = g * e
+        // The node has a clock: it answers 400 to PTC duties of G asked before the fork.
+        h.Node.NodeNow <- Some(fun () -> h.Time.GetUtcNow())
+        h.Node.PtcSlots[first] <- [| 3UL |]
+        let vc = startVc h { defaults with UseEvents = true }
+        let ptcAsked (epoch: Epoch) = h.Node.RequestCount $"POST /eth/v1/validator/duties/ptc/{epoch}"
+        let votes () = postsOf h.Node "payload_attestations"
+        do! h.RunSlots(0UL, first - 1UL)
+        advanceTo h (h.Clock.SlotStart first - TimeSpan.FromMilliseconds 1.0)
+        do! Task.Delay 300
+
+        for epoch in 0UL .. g do
+            Expect.equal (ptcAsked epoch) 0 $"no PTC duties asked for epoch {epoch} before the fork"
+        // The fork slot: the duties are fetched at its start, and the payload event that comes
+        // right after still gets its vote, before the attestation due time.
+        advanceTo h (h.Clock.SlotStart first + TimeSpan.FromMilliseconds 100.0)
+        do! waitUntil vc "PTC duties for G at the fork slot" (fun () -> ptcAsked g > 0)
+        let mutable n = 0
+
+        while List.isEmpty (votes ()) && n < 200 do
+            h.Node.EmitPayloadAvailable first
+            do! Task.Delay 20
+            n <- n + 1
+
+        Expect.isNonEmpty (votes ()) $"the PTC vote in G*E on the payload event; log:\n{vc.Log}"
+        Expect.isLessThan (h.Time.GetUtcNow()) (h.SlotDue first) "before the attestation due time"
+
+        Expect.equal
+            (votes ()
+             |> List.collect jsonItems
+             |> List.map (fun v ->
+                 v.GetProperty("validator_index").GetString(), v.GetProperty("data").GetProperty("slot").GetString()))
+            [ "3", string first ]
+            "one PTC vote, validator 3, slot G*E"
+        // Head events of G name the duties' root as next_epoch_dependent_root: no refetch.
+        do! headUntilDone h first h.Node.EmitHeadV2
+        do! headUntilDone h (first + 1UL) h.Node.EmitHeadV2
+        do! h.RunSlots(first + 2UL, first + 2UL)
+        do! waitUntil vc "PTC duties for G+1 during G" (fun () -> ptcAsked (g + 1UL) > 0)
+        do! Task.Delay 300
+        Expect.equal (ptcAsked g) 1 $"the duties of G fetched once; log:\n{vc.Log}"
+        // A reorg across the fork changes that root: fetched again.
+        h.Node.Reorg()
+        do! headUntilDone h (first + 3UL) h.Node.EmitHeadV2
+        do! h.RunSlots(first + 4UL, first + 4UL)
+        do! waitUntil vc "PTC duties for G again after a new root" (fun () -> ptcAsked g > 1)
+        do! vc.Stop()
+
+        Expect.isTrue
+            (vc.Lines |> Seq.forall (fun l -> not (l.Contains "PTC duties failed")))
+            $"no failed PTC duties call; log:\n{vc.Log}"
+    }
+
+/// Without events: the first Gloas slot's attestation goes out at the Gloas due time and the PTC
+/// vote of a seat in G*E at the fallback time. `before671`: the node still serves the fork epoch's
+/// duties as before beacon-APIs #671 (early, with the general root). The VC does not need that,
+/// and votes on such a node too.
+let private ptcVoteAtTheFork (before671: bool) (h: Harness) =
+    task {
+        addValidators [ h.Node ] 8
+        let e = h.Spec.SlotsPerEpoch
+        let first = g * e
+        h.Node.NodeNow <- Some(fun () -> h.Time.GetUtcNow())
+        h.Node.PtcForkEpochBefore671 <- before671
         h.Node.PtcSlots[first] <- [| 3UL |]
         let vc = startVc h defaults
         let ptcAsked (epoch: Epoch) = h.Node.RequestCount $"POST /eth/v1/validator/duties/ptc/{epoch}"
-        // The epoch loop of G-1 (it starts once the last slot of G-2 is done) fetches duties for G-1 and G.
-        do! h.RunSlots(0UL, (g - 1UL) * e)
-        do! waitUntil vc "PTC duties for G during G-1" (fun () -> ptcAsked g > 0)
-        Expect.isLessThan (h.Time.GetUtcNow()) (h.Clock.SlotStart first) "asked before the fork"
+        do! h.RunSlots(0UL, first - 1UL)
 
-        for epoch in 0UL .. g - 1UL do
-            Expect.equal (ptcAsked epoch) 0 $"no PTC duties asked for Fulu epoch {epoch}"
-
-        do! h.RunSlots((g - 1UL) * e + 1UL, first - 1UL)
+        for epoch in 0UL .. g do
+            Expect.equal (ptcAsked epoch) 0 $"no PTC duties asked for epoch {epoch} before the fork"
         // G*E: the attestation is done once the clock reaches the Gloas due time (25%, not 33%).
         Expect.equal (h.Spec.AttestationDue first) (h.Spec.Bps 2500UL) "Gloas due time"
         advanceTo h (h.Clock.SlotStart first + h.Spec.Bps 2500UL + TimeSpan.FromMilliseconds 1.0)
@@ -276,6 +336,208 @@ let private ptcLookahead (h: Harness) =
                  v.GetProperty("validator_index").GetString(), v.GetProperty("data").GetProperty("slot").GetString()))
             [ "3", string first ]
             "one PTC vote, validator 3, slot G*E"
+
+        Expect.isTrue
+            (vc.Lines |> Seq.forall (fun l -> not (l.Contains "PTC duties failed")))
+            $"no failed PTC duties call; log:\n{vc.Log}"
+    }
+
+let private ptcVotes (n: FakeBeaconNode) =
+    postsOf n "payload_attestations"
+    |> List.collect jsonItems
+    |> List.map (fun v ->
+        v.GetProperty("validator_index").GetString(), v.GetProperty("data").GetProperty("slot").GetString())
+
+/// Time after the first try of each later try of the fork epoch's PTC duties in one slot: pauses of
+/// 250 ms, doubled each time, six tries at most, the last before the latest vote time (5% of the
+/// slot before PAYLOAD_ATTESTATION_DUE_BPS).
+let private retryOffsets (spec: ChainSpec) =
+    let latest = spec.Bps(spec.PayloadAttestationDueBps - 500UL)
+
+    let rec go (at: TimeSpan) (pause: TimeSpan) (tries: int) =
+        if tries < 6 && at + pause < latest then at + pause :: go (at + pause) (pause + pause) (tries + 1) else []
+
+    go TimeSpan.Zero (TimeSpan.FromMilliseconds 250.0) 1
+
+/// A node whose clock is 50 ms behind the VC's still answers 400 for the fork epoch's PTC duties at
+/// the start of slot G*E. The VC asks again 250 ms later in the same slot, and the seat in G*E gets
+/// its vote. Two requests, no more.
+let private ptcRetryAtTheFork (h: Harness) =
+    task {
+        addValidators [ h.Node ] 8
+        let first = g * h.Spec.SlotsPerEpoch
+        h.Node.NodeNow <- Some(fun () -> h.Time.GetUtcNow() - TimeSpan.FromMilliseconds 50.0)
+        h.Node.PtcSlots[first] <- [| 3UL |]
+        let vc = startVc h defaults
+        let ptcAsked () = h.Node.RequestCount $"POST /eth/v1/validator/duties/ptc/{g}"
+        let failures () = vc.Lines |> Seq.filter (fun l -> l.Contains "PTC duties failed: HTTP 400") |> Seq.length
+        do! h.RunSlots(0UL, first - 1UL)
+        advanceTo h (h.Clock.SlotStart first)
+        do! waitUntil vc "the first try, refused" (fun () -> failures () = 1)
+        do! Task.Delay 200
+        Expect.equal (ptcAsked ()) 1 $"one try before the pause is over; log:\n{vc.Log}"
+        advanceTo h (h.Clock.SlotStart first + TimeSpan.FromMilliseconds 250.0)
+        do! waitUntil vc "the second try in the same slot" (fun () -> ptcAsked () = 2)
+        advanceTo h (h.Clock.SlotStart first + h.Spec.Bps 7100UL)
+        do! waitUntil vc "the PTC vote in G*E" (fun () -> not (List.isEmpty (ptcVotes h.Node)))
+        do! h.RunSlots(first, first + 1UL)
+        do! Task.Delay 200
+        do! vc.Stop()
+        Expect.equal (ptcVotes h.Node) [ "3", string first ] "one PTC vote, validator 3, slot G*E"
+        Expect.equal (ptcAsked ()) 2 $"two requests for the fork epoch; log:\n{vc.Log}"
+        Expect.equal (failures ()) 1 $"one refused; log:\n{vc.Log}"
+    }
+
+/// A node a whole slot behind refuses every try of slot G*E. The tries in that slot are those of
+/// retryOffsets and no more: the epoch preparation that runs later in the slot does not ask again.
+/// The first try of slot G*E+1 is served, and the seat there gets its vote.
+let private ptcTriesPerSlot (h: Harness) =
+    task {
+        addValidators [ h.Node ] 8
+        let first = g * h.Spec.SlotsPerEpoch
+        h.Node.NodeNow <- Some(fun () -> h.Time.GetUtcNow() - h.Spec.SlotDuration)
+        h.Node.PtcSlots[first] <- [| 3UL |]
+        h.Node.PtcSlots[first + 1UL] <- [| 4UL |]
+        let vc = startVc h defaults
+        let ptcAsked () = h.Node.RequestCount $"POST /eth/v1/validator/duties/ptc/{g}"
+        do! h.RunSlots(0UL, first - 1UL)
+        Expect.equal (ptcAsked ()) 0 "not asked before the fork"
+        let offsets = TimeSpan.Zero :: retryOffsets h.Spec
+        Expect.isGreaterThan offsets.Length 2 "more than two tries fit"
+        Expect.isLessThanOrEqual offsets.Length 6 "six tries at most"
+
+        for i, at in List.indexed offsets do
+            advanceTo h (h.Clock.SlotStart first + at)
+            do! waitUntil vc $"try {i + 1} of slot G*E" (fun () -> ptcAsked () = i + 1)
+        // The rest of the slot: its attestation, then the next loop pass with its epoch
+        // preparation, while the clock is still in G*E.
+        advanceTo h (h.Clock.SlotStart(first + 1UL) - TimeSpan.FromMilliseconds 1.0)
+        do! h.Waiter.Wait first
+        do! Task.Delay 400
+        Expect.equal (ptcAsked ()) offsets.Length $"the tries of slot G*E; log:\n{vc.Log}"
+        Expect.isEmpty (ptcVotes h.Node) "no seat known in G*E, no vote"
+        advanceTo h (h.Clock.SlotStart(first + 1UL))
+        do! waitUntil vc "the try of slot G*E+1" (fun () -> ptcAsked () = offsets.Length + 1)
+        advanceTo h (h.Clock.SlotStart(first + 1UL) + h.Spec.Bps 7100UL)
+        do! waitUntil vc "the PTC vote in G*E+1" (fun () -> not (List.isEmpty (ptcVotes h.Node)))
+        do! vc.Stop()
+        Expect.equal (ptcVotes h.Node) [ "4", string (first + 1UL) ] "one PTC vote, validator 4, slot G*E+1"
+        Expect.equal (ptcAsked ()) (offsets.Length + 1) $"served at the first try of G*E+1; log:\n{vc.Log}"
+    }
+
+/// The answer with the fork epoch's PTC duties is still on its way when the payload event of slot
+/// G*E comes in. The vote waits for the duties and is cast.
+let private ptcDutiesAfterThePayload (h: Harness) =
+    task {
+        addValidators [ h.Node ] 8
+        let first = g * h.Spec.SlotsPerEpoch
+        h.Node.NodeNow <- Some(fun () -> h.Time.GetUtcNow())
+        h.Node.PtcSlots[first] <- [| 3UL |]
+        let hold = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        let ptcPath = $"/eth/v1/validator/duties/ptc/{g}"
+        h.Node.Delay <- fun path -> if path = ptcPath then hold.Task else Task.CompletedTask
+        let vc = startVc h { defaults with UseEvents = true }
+        do! h.RunSlots(0UL, first - 2UL)
+        // A slot done on its head event: the event stream is connected.
+        do! headUntilDone h (first - 1UL) h.Node.EmitHeadV2
+        Expect.isLessThan (h.Time.GetUtcNow()) (h.SlotDue(first - 1UL)) "slot G*E-1 was done on its head event"
+        advanceTo h (h.Clock.SlotStart first + TimeSpan.FromMilliseconds 100.0)
+        do! waitUntil vc "the PTC duties request of G" (fun () -> h.Node.RequestCount $"POST {ptcPath}" = 1)
+
+        for _ in 1..15 do
+            h.Node.EmitPayloadAvailable first
+            do! Task.Delay 20
+
+        Expect.isEmpty (ptcVotes h.Node) "no vote before the duties are known"
+        hold.SetResult()
+
+        do!
+            waitUntil vc "the PTC vote in G*E once the duties are there" (fun () ->
+                not (List.isEmpty (ptcVotes h.Node)))
+
+        Expect.isLessThan (h.Time.GetUtcNow()) (h.SlotDue first) "on the payload event, not at the fallback time"
+        do! vc.Stop()
+        Expect.equal (ptcVotes h.Node) [ "3", string first ] "one PTC vote, validator 3, slot G*E"
+    }
+
+/// The first answer for the fork epoch has no seat for this VC. A reorg across the fork changes
+/// the root and gives validator 3 a seat: the duties are fetched again and the seat is voted.
+let private ptcSeatAfterReorg (h: Harness) =
+    task {
+        addValidators [ h.Node ] 8
+        let first = g * h.Spec.SlotsPerEpoch
+        h.Node.NodeNow <- Some(fun () -> h.Time.GetUtcNow())
+        let vc = startVc h { defaults with UseEvents = true }
+        let ptcAsked () = h.Node.RequestCount $"POST /eth/v1/validator/duties/ptc/{g}"
+        do! h.RunSlots(0UL, first - 1UL)
+        do! headUntilDone h first h.Node.EmitHeadV2
+        do! headUntilDone h (first + 1UL) h.Node.EmitHeadV2
+        do! h.RunSlots(first + 2UL, first + 2UL)
+        do! Task.Delay 300
+        Expect.equal (ptcAsked ()) 1 $"an answer with no seat and the same root is not fetched again; log:\n{vc.Log}"
+        h.Node.PtcSlots[first + 5UL] <- [| 3UL |]
+        h.Node.Reorg()
+        do! headUntilDone h (first + 3UL) h.Node.EmitHeadV2
+        do! h.RunSlots(first + 4UL, first + 4UL)
+        do! waitUntil vc "PTC duties for G again after a new root" (fun () -> ptcAsked () = 2)
+        advanceTo h (h.Clock.SlotStart(first + 5UL) + h.Spec.Bps 7100UL)
+        do! waitUntil vc "the PTC vote of the new seat" (fun () -> not (List.isEmpty (ptcVotes h.Node)))
+        do! vc.Stop()
+        Expect.equal (ptcVotes h.Node) [ "3", string (first + 5UL) ] "one PTC vote, validator 3, the new seat"
+    }
+
+/// The epoch preparation of the Gloas duties, eight runs at a time and most of them cancelled
+/// at some point (waiting for its gates, in a duties request, or before the start), over 300
+/// rounds. A run ends or is cancelled and nothing else: no gate is released that was not taken.
+/// After it the gates are free: a run that is not cancelled fetches its duties.
+let private gatesUnderCancellation () =
+    task {
+        let h = gloasHarness 1UL
+        addValidators [ h.Node ] 8
+        h.Node.Delay <- fun path -> if path.Contains "/duties/ptc/" then Task.Delay 1 else Task.CompletedTask
+        let vc = startVc h defaults
+        let x = vc.Gloas.Value.Extension
+
+        let view: SchedulerView =
+            {
+                ProposerDuties = fun _ -> ValueNone
+                AttesterDuties = fun _ -> ValueNone
+                SyncDuties = fun _ -> ValueNone
+                HeadRoot = fun _ -> ValueNone
+            }
+
+        let rnd = Random 7
+        let errors = Collections.Concurrent.ConcurrentQueue<exn>()
+
+        for round in 1..300 do
+            use cts = new Threading.CancellationTokenSource()
+            let epoch = uint64 round + 1UL
+            let runs = [ for _ in 1..8 -> Task.Run(fun () -> x.PrepareEpochs view epoch cts.Token) ]
+
+            if round % 4 <> 0 then
+                cts.CancelAfter(rnd.Next(0, 4))
+
+            for r in runs do
+                try
+                    do! r
+                with
+                | :? OperationCanceledException -> ()
+                | e -> errors.Enqueue e
+
+        Expect.isEmpty (List.ofSeq errors) $"no run fails; log:\n{vc.Log}"
+        let last = 1000UL
+        do! (x.PrepareEpochs view last Threading.CancellationToken.None).WaitAsync(TimeSpan.FromSeconds 10.0)
+
+        Expect.isGreaterThan
+            (h.Node.RequestCount $"POST /eth/v1/validator/duties/ptc/{last}")
+            0
+            $"the gates are free after the cancelled runs; log:\n{vc.Log}"
+
+        do! vc.Stop()
+
+        Expect.isFalse
+            (vc.Lines |> Seq.exists (fun l -> l.Contains "semaphore"))
+            $"no gate error in the VC's own runs; log:\n{vc.Log}"
     }
 
 let private dueKeys =
@@ -614,8 +876,22 @@ let tests =
         [
             test "domains of every kind at slots G*E-1 and G*E" { domainsAtBoundary (minimalG ()) }
             testT "aggregates and attestations at G*E-1 and G*E" (fun () -> aggregatesAcrossTheFork (minimalG ()))
-            testT "PTC duties for the first Gloas epoch arrive in the last Fulu epoch" (fun () ->
-                ptcLookahead (minimalG ()))
+            testT "PTC duties of the fork epoch are fetched at the fork, not before" (fun () ->
+                ptcAtTheFork (minimalG ()))
+            testT "attestation and PTC vote in G*E at their due times" (fun () -> ptcVoteAtTheFork false (minimalG ()))
+            testT "PTC vote in G*E on a node that serves the fork epoch as before beacon-APIs #671" (fun () ->
+                ptcVoteAtTheFork true (minimalG ()))
+            testT "PTC duties of the fork epoch refused at the slot start are asked again in the slot" (fun () ->
+                ptcRetryAtTheFork (minimalG ()))
+            testT "PTC duties of the fork epoch: the tries of one slot are bounded" (fun () ->
+                ptcTriesPerSlot (minimalG ()))
+            testT "PTC vote in G*E when the duties arrive after the payload event" (fun () ->
+                ptcDutiesAfterThePayload (minimalG ()))
+            testT "PTC duties of the fork epoch with no seat are fetched again on a new root" (fun () ->
+                ptcSeatAfterReorg (minimalG ()))
+            testT
+                "the Gloas epoch preparation releases only the gates it took, under cancellation"
+                gatesUnderCancellation
             test "due times at slots G*E-1 and G*E" { dueTable "minimal" secondsPerSlot slotsPerEpoch }
             testT "the scheduler keeps each slot's due times across the fork" dueTimesInTheScheduler
             testT "V3 then V4" (fun () -> v3ThenV4 (minimalG ()))
@@ -628,8 +904,15 @@ let tests =
                     test "domains of every kind at slots G*E-1 and G*E" { domainsAtBoundary (mainnetG ()) }
                     testT "aggregates and attestations at G*E-1 and G*E" (fun () ->
                         aggregatesAcrossTheFork (mainnetG ()))
-                    testT "PTC duties for the first Gloas epoch arrive in the last Fulu epoch" (fun () ->
-                        ptcLookahead (mainnetG ()))
+                    testT "PTC duties of the fork epoch are fetched at the fork, not before" (fun () ->
+                        ptcAtTheFork (mainnetG ()))
+                    testT "attestation and PTC vote in G*E at their due times" (fun () ->
+                        ptcVoteAtTheFork false (mainnetG ()))
+                    testT
+                        "PTC duties of the fork epoch refused at the slot start are asked again in the slot"
+                        (fun () -> ptcRetryAtTheFork (mainnetG ()))
+                    testT "PTC duties of the fork epoch: the tries of one slot are bounded" (fun () ->
+                        ptcTriesPerSlot (mainnetG ()))
                     test "due times at slots G*E-1 and G*E" { dueTable "mainnet" 12 32 }
                     testT "V3 then V4" (fun () -> v3ThenV4 (mainnetG ()))
                 ]

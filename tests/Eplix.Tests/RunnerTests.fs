@@ -179,6 +179,117 @@ let tests =
                     Expect.isGreaterThanOrEqual before 4 "epoch 0 was attested"
                 })
 
+            // Rolling upgrade ahead of a fork: the pin schedules Gloas at epoch 3, the node does
+            // not yet. It serves epochs 0 and 1 with a warning per epoch; the check for epoch 2
+            // (F-1, when the duties of F are fetched) needs the pinned epoch. A node that gives
+            // no answer at that check has not shown the fork either.
+            for mode in [ "dropped"; "upgraded"; "silent" ] do
+                let upgraded = mode = "upgraded"
+
+                testT
+                    $"""a node without the pinned Gloas epoch: {(match mode with
+                                                                 | "upgraded" -> "upgraded in epoch 1, kept"
+                                                                 | "silent" -> "no answer at the check for F-1, dropped"
+                                                                 | _ -> "dropped at the check for F-1")}"""
+                    (fun () ->
+                        task {
+                            let h = harness ()
+                            let e = uint64 slotsPerEpoch
+
+                            for i in 0..3 do
+                                h.Node.AddValidator(pubkeyOf i, "active_ongoing") |> ignore
+
+                            let dir = localVcDir (configYamlGloas secondsPerSlot slotsPerEpoch 3UL)
+
+                            let text =
+                                """{ "beacon_node": "http://bn.test", "chain_config": "chain.yaml", "data_dir": "data",
+                               "use_events": false, "allow_start_without_history": ["all"],
+                               "modules": { "local": { "keystores": [ { "path": "keys", "password_file": "password.txt" } ], "reload_interval_seconds": 0 },
+                                            "gloas": { } } }"""
+
+                            let modules = [ LocalModule.create (); Eplix.Gloas.GloasModule.create () ]
+
+                            let config =
+                                match
+                                    Config.parse text dir [ "local"; "gloas" ]
+                                    |> Result.bind (fun c ->
+                                        Runner.configure c modules dir |> Result.map (fun () -> c))
+                                with
+                                | Error es -> failtestf "%A" es
+                                | Ok c -> c
+
+                            let log, lines = Log.memory ()
+                            use cts = new CancellationTokenSource()
+
+                            let run =
+                                runSeeded
+                                    {
+                                        Config = config
+                                        Modules = modules
+                                        Http = new HttpClient(h.Node, false)
+                                        Time = h.Time
+                                        Log = log
+                                        OnSlotDone = h.Waiter.Done
+                                        OnReady = fun _ _ -> ()
+                                    }
+                                    cts.Token
+
+                            let warnings () =
+                                lines
+                                |> Seq.filter (fun l ->
+                                    l.StartsWith "WARN" && l.Contains "does not schedule GLOAS_FORK_EPOCH 3")
+                                |> Seq.length
+
+                            do! h.RunSlots(0UL, e)
+                            Expect.isFalse run.IsCompleted $"running in epoch 1; log: {String.Join('\n', lines)}"
+                            Expect.isGreaterThanOrEqual (warnings ()) 1 "warned"
+
+                            if upgraded then
+                                h.Node.GloasEpoch <- 3UL
+
+                            if mode = "silent" then
+                                h.Node.Fail <- fun path -> path = "/eth/v1/config/spec"
+
+                            let next = h.Clock.SlotStart(2UL * e) + TimeSpan.FromSeconds 3.0
+                            h.Time.Advance(next - h.Time.GetUtcNow())
+
+                            let! winner =
+                                Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(if upgraded then 2.0 else 20.0)))
+
+                            if upgraded then
+                                Expect.isFalse
+                                    (Object.ReferenceEquals(winner, run))
+                                    $"the VC goes on; log: {String.Join('\n', lines)}"
+
+                                cts.Cancel()
+                                let! r = run
+                                Expect.isOk r $"run; log: {String.Join('\n', lines)}"
+                            else
+                                Expect.isTrue
+                                    (Object.ReferenceEquals(winner, run))
+                                    $"the VC stopped; log: {String.Join('\n', lines)}"
+
+                                match run.Result with
+                                | Ok() -> failtest "the run must end with an error"
+                                | Error e ->
+                                    Expect.stringContains e "GLOAS_FORK_EPOCH" "names the value"
+
+                                    if mode = "silent" then
+                                        Expect.stringContains
+                                            e
+                                            "did not answer the check for epoch 2"
+                                            "names the missing answer"
+
+                                Expect.isTrue
+                                    (h.Node.Submissions |> Seq.forall (fun s -> s.Slot < 2UL * e))
+                                    "nothing signed from epoch 2"
+                            // Once per epoch at most: epochs 0 and 1.
+                            Expect.isLessThanOrEqual
+                                (warnings ())
+                                2
+                                $"warned once per epoch; log: {String.Join('\n', lines)}"
+                        })
+
             testT
                 "a module whose stop throws does not keep the others from stopping; the run ends with an error"
                 (fun () ->
