@@ -514,10 +514,10 @@ Differences from Vero: single answers fall back to the next node instead of fail
 
 ### 9.1 The Gloas model (EIP-7732)
 
-Status, read 2026-10-23:
+Status, read 2026-10-23 (the Hoodi bullet 2026-11-30):
 
 - EIP-7732 is in Last Call, deadline 2026-11-01 (ethereum/EIPs `EIPS/eip-7732.md`).
-- Hoodi's Glamsterdam activation was unscheduled on 2026-10-22 (eth-clients/hoodi `2a7efb3c53`, "unschedule Hoodi Glamsterdam activation"). Mainnet has no Gloas epoch.
+- Hoodi's Glamsterdam activation was unscheduled on 2026-10-22 (eth-clients/hoodi `2a7efb3c53`, "unschedule Hoodi Glamsterdam activation") and scheduled again on 2026-11-28, at epoch 143616 (2026-12-15 19:12:24 UTC) with `GLOAS_FORK_VERSION` `0x80000910` (eth-clients/hoodi `615af5e5`). Mainnet has no Gloas epoch.
 - builder-specs marks the pre-Gloas `getHeader`, `registerValidator` and `submitBlindedBlockV2` as deprecated (ethereum/builder-specs `fce64468`, PR #169, 2026-10-20).
 - mev-boost has an open PR "Gloas" (flashbots/mev-boost #914, updated 2026-10-21) that adds the three Gloas builder API endpoints and keeps mev-boost as a proxy between beacon node and relays. Not merged.
 
@@ -709,7 +709,7 @@ The rest of the VC calls these kernels. LeanCIL is new; this is a stretch goal, 
 | Risk | Effect | Mitigation |
 | --- | --- | --- |
 | A new client is a long-term cost: every fork changes containers, duties and APIs | Falling behind a fork stops the validators | Keep the VC small; schema data per fork; spec vectors in CI; budget fork work each cycle |
-| Gloas is still moving (EIP-7732 in Last Call, Hoodi unscheduled, builder API PRs open) | Rework | Gloas code in its own module, written against pinned spec commits |
+| Gloas is still moving (EIP-7732 in Last Call, Hoodi unscheduled once and scheduled again, builder API PRs open) | Rework | Gloas code in its own module, written against pinned spec commits |
 | FSharp.Core and F# idioms raise trim and AOT warnings | Larger binary, or JIT instead of AOT | The AOT publish fails on any warning from outside FSharp.Core; keep a JIT build as fallback; avoid reflection paths |
 | Native blst through a third-party binding | A binding bug signs wrong or crashes | Spec vectors; verify every combined signature; pin the package |
 | Threshold latency: the VC waits for the m-th fastest signer | Late attestations when one signer is slow and another restarts | Warm pools, priorities, per-member budgets; dashboards per member |
@@ -745,7 +745,7 @@ GitHub, read 2026-10-23:
 - ethereum/builder-specs main `fce64468` (`specs/gloas/builder.md`, `specs/gloas/validator.md`, PR #169).
 - ethereum/beacon-APIs master `79b9b05e` (`apis/validator/block.v4.yaml`, `duties/ptc.yaml`, `payload_attestation_data.yaml`, `proposer_preferences.yaml`, `builder_preferences.yaml`, `execution_payload_envelope.yaml`, `types/gloas/builder_entry.yaml`).
 - ethereum/EIPs `EIPS/eip-7732.md` (Last Call, deadline 2026-11-01).
-- eth-clients/hoodi `2a7efb3c53` (Glamsterdam unscheduled).
+- eth-clients/hoodi `2a7efb3c53` (Glamsterdam unscheduled) and `615af5e5` (scheduled at epoch 143616).
 - serenita-org/vero at `b89214b` (`src/providers/multi_beacon_node.py`, `docs/docs/reference/using_multiple_beacon_nodes.md`).
 - flashbots/mev-boost PR #914 "Gloas" (open).
 - dotnet/core `release-notes/releases-index.json`; dotnet/fsharp `docs/release-notes/.Language/10.0.md`.

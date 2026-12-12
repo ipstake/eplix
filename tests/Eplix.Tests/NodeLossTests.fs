@@ -260,26 +260,27 @@ let tests =
 
             testT "on a built-in network a node off the pin is left out and the VC starts on the others" (fun () ->
                 task {
-                    let hoodi = (Networks.anchor "hoodi").Value
-                    let pinned = (ChainSource.Network "hoodi").Pinned
-                    // Well after Fulu (epoch 50688), so the Electra check passes.
+                    // Mainnet: it schedules no Gloas, so the local module alone may start.
+                    let mainnet = (Networks.anchor "mainnet").Value
+                    let pinned = (ChainSource.Network "mainnet").Pinned
+                    // Well after Fulu (epoch 411392), so the Electra check passes.
                     let time =
                         FakeTimeProvider(
-                            DateTimeOffset.FromUnixTimeSeconds(int64 hoodi.GenesisTime)
-                            + TimeSpan.FromSeconds(51000.0 * 384.0 + 0.5)
+                            DateTimeOffset.FromUnixTimeSeconds(int64 mainnet.GenesisTime)
+                            + TimeSpan.FromSeconds(412000.0 * 384.0 + 0.5)
                         )
 
                     let fake () =
-                        let n = new FakeBeaconNode(hoodi.GenesisTime, 12, 32, "mainnet")
-                        n.GenesisValidatorsRoot <- hoodi.GenesisValidatorsRoot
+                        let n = new FakeBeaconNode(mainnet.GenesisTime, 12, 32, "mainnet")
+                        n.GenesisValidatorsRoot <- mainnet.GenesisValidatorsRoot
                         n.GenesisForkVersion <- pinned["GENESIS_FORK_VERSION"]
                         n.SpecOverride <- pinned |> Map.toList
                         n
 
                     let nodes = [ fake (); fake (); fake () ]
-                    nodes[1].ReportedGenesisTime <- hoodi.GenesisTime - 600UL
+                    nodes[1].ReportedGenesisTime <- mainnet.GenesisTime - 600UL
                     let dir = localVcDir (configYaml secondsPerSlot slotsPerEpoch)
-                    let config, modules = configFor dir 3 2 "\"network\": \"hoodi\""
+                    let config, modules = configFor dir 3 2 "\"network\": \"mainnet\""
                     let log, lines = Log.memory ()
 
                     let opts =
@@ -308,11 +309,11 @@ let tests =
 
                     Expect.isTrue
                         (lines
-                         |> Seq.exists (fun l -> l.StartsWith "ERROR" && l.Contains "genesis_time: network hoodi"))
+                         |> Seq.exists (fun l -> l.StartsWith "ERROR" && l.Contains "genesis_time: network mainnet"))
                         "logged against the pin"
 
                     let kept = File.ReadAllText(Path.Combine(config.DataDir, "chain-anchor"))
-                    Expect.stringContains kept $"genesis_time: {hoodi.GenesisTime}" "the data dir keeps the anchor"
+                    Expect.stringContains kept $"genesis_time: {mainnet.GenesisTime}" "the data dir keeps the anchor"
                     // With 2 of 3 off the pin the threshold is out of reach: no start.
                     nodes[2].GenesisValidatorsRoot <- otherRoot
                     let! r = Runner.runWith opts cts.Token (fun _ _ -> Task.FromResult(Ok()))

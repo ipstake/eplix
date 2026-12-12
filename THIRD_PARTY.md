@@ -12,7 +12,7 @@ projects or follow their code.
 | `tests/fixtures/beacon/` | written from the examples and schemas of ethereum/beacon-APIs (`tests/fixtures/beacon/README.md`) | CC0-1.0 |
 | `tests/fixtures/eip2335/` | the test vectors of EIP-2335 | CC0-1.0 |
 | `tests/fixtures/networks/mainnet.consensus-specs-065bcd5.yaml` | ethereum/consensus-specs `configs/mainnet.yaml` | CC0-1.0 |
-| `tests/fixtures/networks/hoodi.eth-clients-2a7efb3c.yaml`, `sepolia.eth-clients-7b1b9d95.yaml` | eth-clients/hoodi and eth-clients/sepolia `config.yaml` | none stated in the files |
+| `tests/fixtures/networks/hoodi.eth-clients-615af5e5.yaml`, `sepolia.eth-clients-7b1b9d95.yaml` | eth-clients/hoodi and eth-clients/sepolia `config.yaml` | none stated in the files |
 | `tests/fixtures/remote-signing-api/schemas.json` | ethereum/remote-signing-api v1.4.0, converted by `scripts/remote-signing-schemas.py` | CC0-1.0 |
 
 ## Test data fetched, not in the repository
