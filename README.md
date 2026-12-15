@@ -25,7 +25,7 @@ It signs with local keystores, **Dirk**, **Web3Signer** or remote TEE signers. I
 
 ## Status
 
-Version 0.1.0. It builds for linux-x64 only; a linux-arm64 build is planned. There are no binary releases yet, so build from source. [ROADMAP.md](ROADMAP.md) lists planned work, and [SECURITY.md](SECURITY.md) says which versions get security fixes and how to report a problem.
+Version 0.1.1. It builds for linux-x64 only; a linux-arm64 build is planned. There are no binary releases yet, so build from source. [ROADMAP.md](ROADMAP.md) lists planned work, and [SECURITY.md](SECURITY.md) says which versions get security fixes and how to report a problem.
 
 ## Quick start
 
