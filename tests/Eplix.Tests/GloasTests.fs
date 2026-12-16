@@ -1324,3 +1324,136 @@ let tests =
                         "Gloas attestations"
                 })
         ]
+
+/// The outcome of the self-built envelope of `slot`: published, or the reason the proposal failed.
+let private envelopeOutcome (r: Running) (slot: Slot) =
+    r.Gloas.Events
+    |> Seq.tryPick (fun e ->
+        match e with
+        | EnvelopePublished(s, _) when s = slot -> Some(Ok())
+        | ProposalFailed(s, why) when s = slot -> Some(Error why)
+        | _ -> None)
+
+/// Moves the clock on in steps of 250 ms, not past `limit`, until `cond` holds.
+let private stepUntil (h: Harness) (r: Running) (what: string) (limit: DateTimeOffset) (cond: unit -> bool) =
+    task {
+        let sw = Diagnostics.Stopwatch.StartNew()
+
+        while not (cond ()) && sw.Elapsed < TimeSpan.FromSeconds 20.0 do
+            if h.Time.GetUtcNow() < limit then
+                h.Time.Advance(TimeSpan.FromMilliseconds 250.0)
+
+            do! Task.Delay 20
+
+        if not (cond ()) then
+            failtestf "timed out waiting for %s; log:\n%s" what (String.Join("\n", r.Lines))
+    }
+
+/// Counts eplix_duties_missed for the duty "block" while it lives.
+type private BlockMisses() =
+    let count = [| 0L |]
+    let listener = new Diagnostics.Metrics.MeterListener()
+
+    do
+        listener.InstrumentPublished <-
+            fun i l ->
+                if i.Meter.Name = Metrics.MeterName && i.Name = "eplix_duties_missed" then
+                    l.EnableMeasurementEvents i
+
+        listener.SetMeasurementEventCallback<int64>(fun _ v tags _ ->
+            for t in tags do
+                if t.Key = "duty" && string t.Value = "block" then
+                    Interlocked.Add(&count[0], v) |> ignore)
+
+        listener.Start()
+
+    member _.Count = Interlocked.Read &count[0]
+
+    interface IDisposable with
+        member _.Dispose() = listener.Dispose()
+
+let private envelopeGets (h: Harness) = h.Node.RequestCount "GET /eth/v1/beacon/execution_payload_envelopes/0x"
+
+/// Runs up to slot 10, whose proposer is key 3, and holds the node's answer to the envelope
+/// POST until the returned source is set. Returns once the node has the POST.
+let private startHeldEnvelope (h: Harness) =
+    task {
+        addValidators h
+        h.Node.Proposals[10UL] <- 3UL
+        let reply = TaskCompletionSource()
+        h.Node.EnvelopeReply <- fun () -> reply.Task
+        let r = start h Settings.Default None false
+        do! h.RunSlots(0UL, 9UL)
+        advanceTo h (h.SlotDue 10UL + TimeSpan.FromMilliseconds 1.0)
+        do! waitForLog r.Lines "the envelope of slot 10" (fun () -> h.Node.PublishedEnvelopes.Count > 0)
+        return r, reply
+    }
+
+[<Tests>]
+let envelopePublishTests =
+    testSequenced
+    <| testList
+        "gloas envelope publish"
+        [
+            testT "an envelope the node answers too late for, but holds, is not a failed proposal" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    let! r, reply = startHeldEnvelope h
+
+                    do!
+                        stepUntil h r "the envelope's outcome" (h.Clock.SlotStart 12UL) (fun () ->
+                            (envelopeOutcome r 10UL).IsSome)
+
+                    reply.SetResult()
+                    do! r.Stop()
+                    Expect.equal (envelopeOutcome r 10UL) (Some(Ok())) "published, not a failed proposal"
+                    Expect.isGreaterThan (envelopeGets h) 0 "the node was asked for the envelope"
+
+                    Expect.isFalse
+                        (r.Lines |> Seq.exists (fun l -> l.Contains "slot 10: proposal" && l.Contains "failed"))
+                        "no failure logged"
+
+                    Expect.isTrue
+                        (r.Lines
+                         |> Seq.exists (fun l -> l.Contains "slot 10" && l.Contains "the node holds the envelope"))
+                        "a warning names the late answer"
+                })
+
+            testT "an envelope the node never holds is a failed proposal, after a check" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    h.Node.EnvelopeLost <- true
+                    use misses = new BlockMisses()
+                    let! r, reply = startHeldEnvelope h
+
+                    do!
+                        stepUntil h r "the envelope's outcome" (h.Clock.SlotStart 12UL) (fun () ->
+                            (envelopeOutcome r 10UL).IsSome)
+
+                    reply.SetResult()
+                    do! r.Stop()
+
+                    match envelopeOutcome r 10UL with
+                    | Some(Error why) -> Expect.stringContains why "publish envelope: timeout" "reason"
+                    | other -> failtestf "expected a failed proposal, got %A" other
+
+                    Expect.isGreaterThan (envelopeGets h) 0 "the node was asked for the envelope first"
+                    Expect.equal misses.Count 1L "counted as a missed block"
+                })
+
+            testT "an envelope the node refuses fails the proposal at once" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    addValidators h
+                    h.Node.Proposals[10UL] <- 3UL
+                    h.Node.EnvelopeStatus <- Net.HttpStatusCode.BadRequest
+                    use misses = new BlockMisses()
+                    let r = start h Settings.Default None false
+                    let! why = proposalFails h r 10UL 10UL
+                    do! r.Stop()
+                    Expect.stringContains why "publish envelope: HTTP 400" "reason"
+                    Expect.equal (envelopeGets h) 0 "no check after a refusal"
+                    Expect.isLessThan (h.Time.GetUtcNow()) (h.Clock.SlotStart 11UL) "failed within the slot"
+                    Expect.equal misses.Count 1L "counted as a missed block"
+                })
+        ]

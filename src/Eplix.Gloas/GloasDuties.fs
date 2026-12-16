@@ -476,6 +476,29 @@ type GloasDuties(core: CoreServices, settings: Settings) =
 
     // ---- Proposals ----
 
+    /// How long before the slot ends an envelope publish stops waiting for the node's answer,
+    /// so the node can still be asked whether it holds the envelope: a sixth of the slot.
+    let envelopeCheckWindow = TimeSpan.FromTicks(clock.SlotDuration.Ticks / 6L)
+
+    /// Whether a node holds an envelope whose publish timed out. `ask` asks the nodes it went
+    /// to; it runs at once and then again each quarter of the check window while the slot
+    /// lasts. A node that fails to answer counts as not holding it.
+    let envelopeHeld (ask: unit -> Task<Result<bool, ApiError>[]>) (slotEnd: DateTimeOffset) (ct: CancellationToken) =
+        task {
+            let pause = TimeSpan.FromTicks(envelopeCheckWindow.Ticks / 4L)
+            let mutable held = false
+            let mutable asking = true
+
+            while asking do
+                let! answers = ask ()
+                held <- answers |> Array.exists (fun a -> a = Ok true)
+                let next = clock.Now + pause
+
+                if held || next >= slotEnd then asking <- false else do! clock.WaitUntil(next, ct)
+
+            return held
+        }
+
     let header (block: Ssz.SszValue) : BeaconBlockHeader =
         let b = Gloas.f block
 
@@ -541,7 +564,8 @@ type GloasDuties(core: CoreServices, settings: Settings) =
             let slot = d.Slot
             let epoch = spec.EpochOf slot
 
-            let fail (why: string) =
+            let fail (reason: string) (why: string) =
+                Metrics.missed "block" reason 1
                 note (ProposalFailed(slot, why))
                 log.Error $"slot {slot}: proposal by {d.PubKey.Short} failed: {why}"
                 false
@@ -625,7 +649,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                     }
 
                 match chosen with
-                | Error why -> return fail why
+                | Error why -> return fail Metrics.Reason.BeaconNode why
                 | Ok(p, node, bid) ->
                     let h = header p.Block
                     let selfBuilt = bid.BuilderIndex = Gloas.selfBuild
@@ -667,7 +691,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                             | ValueNone -> b.PublishBlock("gloas", signedBlock, ct)
 
                         match! nodes.Broadcast(publish, NodeRole.BlockPublish, BroadcastTopic.Blocks) with
-                        | Error e -> return fail $"publish: {e.Describe}"
+                        | Error e -> return fail Metrics.Reason.Submit $"publish: {e.Describe}"
                         | Ok() ->
                             let root = Codec.hashBeaconBlockHeader h
                             note (BlockProposed(slot, root, selfBuilt))
@@ -690,7 +714,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                     }
 
                                 match envelope with
-                                | Error why -> return fail why
+                                | Error why -> return fail Metrics.Reason.BeaconNode why
                                 | Ok env ->
                                     let e = Gloas.f env
                                     let payload = Gloas.f e[0]
@@ -701,16 +725,19 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         || Root.Of(Codec.asBytes e[4]) <> h.ParentRoot
                                         || Codec.asU payload[18] <> slot
                                     then
-                                        return fail "the envelope does not belong to the block"
+                                        return
+                                            fail Metrics.Reason.BeaconNode "the envelope does not belong to the block"
                                     // The payload must be the one the bid committed to, so it
                                     // pays the fee recipient the bid check accepted.
                                     elif not (Gloas.same (Codec.asBytes payload[1]) bid.FeeRecipient) then
                                         return
                                             fail
+                                                Metrics.Reason.BeaconNode
                                                 $"the envelope pays {Hex.encodeArray (Codec.asBytes payload[1])}, the bid {Hex.encodeArray bid.FeeRecipient}"
                                     elif not (Gloas.same (Codec.asBytes payload[12]) bid.BlockHash) then
                                         return
                                             fail
+                                                Metrics.Reason.BeaconNode
                                                 $"the envelope's block hash {Hex.encodeArray (Codec.asBytes payload[12])} is not the bid's"
                                     elif
                                         Codec.asU payload[7] <> bid.GasLimit
@@ -718,7 +745,9 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         || not (Gloas.same (Codec.asBytes payload[5]) bid.PrevRandao)
                                     then
                                         return
-                                            fail "the envelope's gas limit, parent hash or prev_randao is not the bid's"
+                                            fail
+                                                Metrics.Reason.BeaconNode
+                                                "the envelope's gas limit, parent hash or prev_randao is not the bid's"
                                     else
                                         let msg =
                                             {
@@ -751,6 +780,30 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         | Signed es ->
                                             let signedEnv = Ssz.Fields [| env; Ssz.Bytes es.Bytes |]
 
+                                            // A node answers once it has broadcast and imported
+                                            // the envelope, so the wait runs until shortly
+                                            // before the slot ends, and a send that got no
+                                            // answer is not a failure yet.
+                                            let wait = deadline - envelopeCheckWindow - clock.Now
+                                            let timedOut = ref false
+
+                                            let send (b: BeaconClient) (envelope: Publication) (blobs: bool) =
+                                                task {
+                                                    let! r =
+                                                        b.PublishExecutionPayloadEnvelope(
+                                                            envelope,
+                                                            blobs,
+                                                            ct,
+                                                            wait,
+                                                            clock.Time
+                                                        )
+
+                                                    if r = Error ApiError.Timeout then
+                                                        timedOut.Value <- true
+
+                                                    return r
+                                                }
+
                                             let! published =
                                                 match early with
                                                 | ValueSome(struct (_, _, encoding)) ->
@@ -761,36 +814,54 @@ type GloasDuties(core: CoreServices, settings: Settings) =
 
                                                         return!
                                                             nodes.Broadcast(
-                                                                (fun b ->
-                                                                    b.PublishExecutionPayloadEnvelope(
-                                                                        contents,
-                                                                        true,
-                                                                        ct
-                                                                    )),
+                                                                (fun b -> send b contents true),
                                                                 NodeRole.BlockPublish,
                                                                 BroadcastTopic.Blocks
                                                             )
                                                     }
                                                 | ValueNone ->
                                                     // Stateful: only the node that built it holds the blobs.
-                                                    node.PublishExecutionPayloadEnvelope(
-                                                        Publication.Of(
+                                                    send
+                                                        node
+                                                        (Publication.Of(
                                                             Schemas.Gloas.signedExecutionPayloadEnvelope preset,
                                                             signedEnv
-                                                        ),
-                                                        false,
-                                                        ct
-                                                    )
+                                                        ))
+                                                        false
 
                                             match published with
                                             | Ok() ->
                                                 note (EnvelopePublished(slot, root))
                                                 log.Info $"slot {slot}: payload envelope published"
                                                 return true
-                                            | Error err -> return fail $"publish envelope: {err.Describe}"
-                                        | other -> return fail $"envelope signature: {other.Describe}"
-                    | other -> return fail $"block signature: {other.Describe}"
-            | other -> return fail $"RANDAO reveal: {other.Describe}"
+                                            | Error err when timedOut.Value ->
+                                                let ask () : Task<Result<bool, ApiError>[]> =
+                                                    let has (b: BeaconClient) = b.HasExecutionPayloadEnvelope(root, ct)
+
+                                                    match early with
+                                                    | ValueSome _ -> nodes.AskAll(has, NodeRole.BlockPublish)
+                                                    | ValueNone -> Task.WhenAll [| has node |]
+
+                                                match! envelopeHeld ask deadline ct with
+                                                | true ->
+                                                    note (EnvelopePublished(slot, root))
+
+                                                    log.Warn
+                                                        $"slot {slot}: publish envelope: {err.Describe}, but the node holds the envelope; it counts as published"
+
+                                                    return true
+                                                | false ->
+                                                    return
+                                                        fail
+                                                            Metrics.Reason.Submit
+                                                            $"publish envelope: {err.Describe}; a send timed out, and no node holds the envelope"
+                                            | Error err ->
+                                                return fail Metrics.Reason.Submit $"publish envelope: {err.Describe}"
+                                        | other ->
+                                            return
+                                                fail (Metrics.missReason other) $"envelope signature: {other.Describe}"
+                    | other -> return fail (Metrics.missReason other) $"block signature: {other.Describe}"
+            | other -> return fail (Metrics.missReason other) $"RANDAO reveal: {other.Describe}"
         }
 
     member _.Events = events

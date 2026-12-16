@@ -125,6 +125,8 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
     let published = ConcurrentQueue<string * string * byte[]>()
     let ptcSlots = ConcurrentDictionary<Slot, uint64[]>()
     let envelopes = ConcurrentDictionary<Slot, Ssz.SszValue>()
+    /// Published envelopes the node kept, by the hex of their beacon block root.
+    let imported = ConcurrentDictionary<string, Ssz.SszValue>()
     let publishedEnvelopes = ConcurrentQueue<string * string * byte[]>()
     let builderConfigs = ConcurrentQueue<string>()
     let builderUrls = ConcurrentQueue<string>()
@@ -151,6 +153,13 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
         resp.Content <- new ByteArrayContent(toBytes write)
         resp.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue "application/json"
         resp
+
+    let error (status: HttpStatusCode) (message: string) =
+        json status (fun w ->
+            w.WriteStartObject()
+            w.WriteNumber("code", int status)
+            w.WriteString("message", message)
+            w.WriteEndObject())
 
     let dataObj (w: Utf8JsonWriter) (inner: Utf8JsonWriter -> unit) =
         w.WriteStartObject()
@@ -247,6 +256,18 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
     member val EnvelopePrevRandao: byte[] option = None with get, set
     /// Published envelopes: (Eth-Blob-Data-Included, content type, body).
     member _.PublishedEnvelopes = publishedEnvelopes
+
+    /// The status of POST /eth/v1/beacon/execution_payload_envelopes. Not 200: the envelope is
+    /// refused and not kept.
+    member val EnvelopeStatus = HttpStatusCode.OK with get, set
+
+    /// Awaited after the node took a published envelope and before it answers the POST, as a
+    /// node that answers only after the column broadcast and the payload import.
+    member val EnvelopeReply: unit -> Task = (fun () -> Task.CompletedTask) with get, set
+
+    /// True: a published envelope is not kept, so
+    /// GET /eth/v1/beacon/execution_payload_envelopes/{block_id} answers 404 for it.
+    member val EnvelopeLost = false with get, set
     /// BuilderConfig bodies of produceBlockV4, as JSON text.
     member _.BuilderConfigs = builderConfigs
     /// Eth-Builder-Url headers of published blocks.
@@ -1041,9 +1062,36 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                             | null -> ""
                             | c -> c.Headers.ContentType.MediaType
 
-                        publishedEnvelopes.Enqueue((header "Eth-Blob-Data-Included", contentType, bodyBytes))
-                        order.Enqueue "envelope"
-                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        if this.EnvelopeStatus <> HttpStatusCode.OK then
+                            return error this.EnvelopeStatus "Invalid signed execution payload envelope"
+                        else
+                            publishedEnvelopes.Enqueue((header "Eth-Blob-Data-Included", contentType, bodyBytes))
+                            order.Enqueue "envelope"
+                            // The envelope of the latest block the node built.
+                            if not this.EnvelopeLost && not envelopes.IsEmpty then
+                                let env = envelopes[Seq.max envelopes.Keys]
+                                imported[Hex.encodeArray (Codec.asBytes (Codec.fields env).[3])] <- env
+
+                            do! (this.EnvelopeReply()).WaitAsync ct
+                            return new HttpResponseMessage(HttpStatusCode.OK)
+                    | "GET", [| "eth"; "v1"; "beacon"; "execution_payload_envelopes"; blockId |] ->
+                        match imported.TryGetValue blockId with
+                        | true, env ->
+                            return
+                                json HttpStatusCode.OK (fun w ->
+                                    w.WriteStartObject()
+                                    w.WriteString("version", "gloas")
+                                    w.WriteBoolean("execution_optimistic", false)
+                                    w.WriteBoolean("finalized", false)
+                                    w.WritePropertyName "data"
+
+                                    SszJson.write
+                                        w
+                                        (Schemas.Gloas.signedExecutionPayloadEnvelope preset)
+                                        (Ssz.Fields [| env; Ssz.Bytes infinitySignature |])
+
+                                    w.WriteEndObject())
+                        | _ -> return error HttpStatusCode.NotFound "Execution payload envelope not found"
                     | "POST", [| "eth"; "v1"; "validator"; "duties"; "sync"; epochText |] ->
                         let epoch = UInt64.Parse epochText
 
