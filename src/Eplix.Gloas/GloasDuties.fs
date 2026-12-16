@@ -110,6 +110,13 @@ type GloasDuties(core: CoreServices, settings: Settings) =
     let ptcGate = new SemaphoreSlim(1, 1)
     let available = Dictionary<Slot, TaskCompletionSource>()
     let preferencesSent = HashSet<struct (Slot * Root)>()
+    /// Preferences a node refused with 400, by slot and dependent root: not sent again.
+    let preferencesRefused = HashSet<struct (Slot * Root)>()
+    /// Per epoch: the scheduler's proposer duties (v1) and the v2 duties fetched for them, or
+    /// ValueNone when no node serves v2. The scheduler fetches its duties again when the
+    /// dependent root changes, and a new answer of it asks for v2 again.
+    let preferenceDuties = Dictionary<Epoch, struct (Duties<ProposerDuty> * Duties<ProposerDuty> voption)>()
+    let mutable v2Warned = false
     let missingFeeRecipient = HashSet<PubKey>()
     let events = RecentQueue<GloasEvent>(RecentQueue.Kept)
     // One PrepareEpochs run at a time: the scheduler starts one per slot, and a slow signer must
@@ -396,21 +403,81 @@ type GloasDuties(core: CoreServices, settings: Settings) =
 
     // ---- Proposer preferences ----
 
+    /// The v2 proposer duties of `epoch` for the scheduler's `duties`, asked once per answer of
+    /// the scheduler's. ValueNone: no node serves v2 (404 or 405; warned once), or the call
+    /// failed and the next slot asks again.
+    let v2Duties (epoch: Epoch) (duties: Duties<ProposerDuty>) (ct: CancellationToken) =
+        task {
+            let known =
+                lock gate (fun () ->
+                    match preferenceDuties.TryGetValue epoch with
+                    | true, struct (d, v2) when obj.ReferenceEquals(d, duties) -> ValueSome v2
+                    | _ -> ValueNone)
+
+            match known with
+            | ValueSome v2 -> return v2
+            | ValueNone ->
+                match!
+                    nodes.CallPreferring(
+                        (fun b -> b.ProposerDutiesV2(epoch, ct)),
+                        (fun d -> not d.ExecutionOptimistic),
+                        NodeRole.Duties
+                    )
+                with
+                | Ok v2 ->
+                    lock gate (fun () -> preferenceDuties[epoch] <- struct (duties, ValueSome v2))
+                    return ValueSome v2
+                | Error(ApiError.Http((404 | 405), _)) ->
+                    lock gate (fun () -> preferenceDuties[epoch] <- struct (duties, ValueNone))
+
+                    if not v2Warned then
+                        v2Warned <- true
+
+                        log.Warn
+                            $"epoch {epoch}: no beacon node serves the v2 proposer duties (GET /eth/v2/validator/duties/proposer), which name the dependent root of proposer preferences; none are sent, and builders' bids for this VC's slots are ignored"
+
+                    return ValueNone
+                | Error e ->
+                    log.Debug $"epoch {epoch}: proposer duties v2: {e.Describe}"
+                    return ValueNone
+        }
+
     /// ProposerPreferences for the future proposal slots of `epoch` (validator.md, "Broadcasting
-    /// SignedProposerPreferences"): once per slot and dependent root.
+    /// SignedProposerPreferences"): once per slot and dependent root. The root is the one of the
+    /// v2 proposer duties (get_shuffling_dependent_root): nodes reject a later block, such as the
+    /// v1 root (p2p-interface.md, validate_proposer_preferences_gossip). The slots and keys
+    /// are the scheduler's, from v1, and v2 is asked only while a proposal is ahead.
     let sendPreferences (view: SchedulerView) (epoch: Epoch) (ct: CancellationToken) =
         task {
-            match view.ProposerDuties epoch with
-            | ValueNone -> ()
-            | ValueSome duties ->
-                let now = defaultValueArg clock.CurrentSlot 0UL
+            let now = defaultValueArg clock.CurrentSlot 0UL
 
+            let ahead =
+                match view.ProposerDuties epoch with
+                | ValueSome duties when duties.Data |> Array.exists (fun d -> d.Slot > now && activeKey d.PubKey) ->
+                    ValueSome duties
+                | _ -> ValueNone
+
+            let! v2 =
+                match ahead with
+                | ValueSome duties -> v2Duties epoch duties ct
+                | ValueNone -> Task.FromResult ValueNone
+
+            match ahead, v2 with
+            | ValueNone, _
+            | _, ValueNone -> ()
+            | ValueSome v1, ValueSome duties ->
                 let todo =
-                    duties.Data
+                    v1.Data
                     |> Array.filter (fun d ->
                         d.Slot > now
                         && activeKey d.PubKey
-                        && lock gate (fun () -> not (preferencesSent.Contains(struct (d.Slot, duties.DependentRoot)))))
+                        // A slot the two answers give to different validators (a reorg between
+                        // them) waits for the scheduler's next fetch.
+                        && duties.Data
+                           |> Array.exists (fun x -> x.Slot = d.Slot && x.ValidatorIndex = d.ValidatorIndex)
+                        && lock gate (fun () ->
+                            let key = struct (d.Slot, duties.DependentRoot)
+                            not (preferencesSent.Contains key) && not (preferencesRefused.Contains key)))
 
                 let prefs =
                     todo
@@ -471,6 +538,34 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                             let slots = signed |> Array.map (fun s -> s.Message.ProposalSlot) |> List.ofArray
                             note (PreferencesSent slots)
                             log.Info $"""proposer preferences for slots {String.Join(", ", slots)}"""
+                        | Error(ApiError.Http(400, _) | ApiError.Rejected _ as e) ->
+                            // The node's check failed, and would fail again for the same slot
+                            // and root. With failures per item, the other items were accepted.
+                            let refusedAt (i: int) =
+                                match e with
+                                | ApiError.Rejected failures -> failures |> List.exists (fun f -> f.Index = i)
+                                | _ -> true
+
+                            let refused, accepted =
+                                signed |> Array.indexed |> Array.partition (fun (i, _) -> refusedAt i)
+
+                            let key (s: SignedProposerPreferences) =
+                                struct (s.Message.ProposalSlot, s.Message.DependentRoot)
+
+                            lock gate (fun () ->
+                                for _, s in refused do
+                                    preferencesRefused.Add(key s) |> ignore
+
+                                for _, s in accepted do
+                                    preferencesSent.Add(key s) |> ignore)
+
+                            if accepted.Length > 0 then
+                                note (PreferencesSent [ for _, s in accepted -> s.Message.ProposalSlot ])
+
+                            let slots = refused |> Array.map (fun (_, s) -> string s.Message.ProposalSlot)
+
+                            log.Warn
+                                $"""proposer preferences for slots {String.Join(", ", slots)} refused: {e.Describe}; not sent again unless the dependent root changes"""
                         | Error e -> log.Warn $"submitting proposer preferences: {e.Describe}"
         }
 
@@ -940,7 +1035,14 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         available.Remove s |> ignore
 
                                 preferencesSent.RemoveWhere(fun struct (s, _) -> spec.EpochOf s + 2UL < epoch)
-                                |> ignore)
+                                |> ignore
+
+                                preferencesRefused.RemoveWhere(fun struct (s, _) -> spec.EpochOf s + 2UL < epoch)
+                                |> ignore
+
+                                for old in List.ofSeq preferenceDuties.Keys do
+                                    if old + 2UL < epoch then
+                                        preferenceDuties.Remove old |> ignore)
                         })
                     :> Task
             RunSlot =

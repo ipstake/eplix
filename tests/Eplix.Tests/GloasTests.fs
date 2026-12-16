@@ -1457,3 +1457,164 @@ let envelopePublishTests =
                     Expect.equal misses.Count 1L "counted as a missed block"
                 })
         ]
+
+let private preferenceRoots (h: Harness) =
+    posts h "proposer_preferences"
+    |> List.collect jsonItems
+    |> List.map (fun x ->
+        (Codec.proposerPreferencesOf (SszJson.read Schemas.Gloas.proposerPreferences (x.GetProperty "message")))
+            .DependentRoot)
+
+/// Requests of the proposal flow: proposer duties, block production and publishing, envelopes,
+/// and what a proposer tells nodes and builders ahead.
+let private proposalFlow (line: string) =
+    [
+        "/duties/proposer/"
+        "/validator/blocks/"
+        "/beacon/blocks"
+        "/beacon/blinded_blocks"
+        "execution_payload"
+        "proposer_preferences"
+        "builder_preferences"
+        "prepare_beacon_proposer"
+        "register_validator"
+    ]
+    |> List.exists line.Contains
+
+/// Compares the node's requests ("METHOD path", in arrival order) with the log recorded from
+/// v0.1.1 (commit 47eebb2f) in tests/fixtures/requests/. EPLIX_RECORD_REQUESTS=1 writes the
+/// log instead; only for a change of the test itself.
+let private sameRequestsAsV011 (name: string) (h: Harness) =
+    let file = Path.Combine(fixtures, "requests", name)
+    let actual = List.ofSeq h.Node.Requests
+
+    if Environment.GetEnvironmentVariable "EPLIX_RECORD_REQUESTS" = "1" then
+        File.WriteAllLines(file, actual)
+
+    let recorded = List.ofArray (File.ReadAllLines file)
+
+    Expect.equal
+        (actual |> List.filter proposalFlow)
+        (recorded |> List.filter proposalFlow)
+        "the proposal requests of v0.1.1, in the same order"
+
+    Expect.equal (List.sort actual) (List.sort recorded) "no request added or dropped"
+
+    Expect.isFalse
+        (actual |> List.exists (fun x -> x.Contains "/eth/v2/validator/duties/proposer"))
+        "no v2 proposer duties"
+
+    Expect.isFalse (actual |> List.exists (fun x -> x.Contains "proposer_preferences")) "no preferences"
+    Expect.isTrue (actual |> List.exists (fun x -> x.Contains "/eth/v3/validator/blocks/")) "proposed"
+
+/// Two epochs with proposals at slots 4 and 10, then the request log against the recorded one.
+let private preGloasRun (h: Harness) (name: string) =
+    task {
+        addValidators h
+        h.Node.Proposals[4UL] <- 5UL
+        h.Node.Proposals[10UL] <- 3UL
+        let r = start h Settings.Default None false
+        do! runProposals h r 15UL (fun () -> h.Node.Published.Count)
+        do! Task.Delay 300
+        do! r.Stop()
+        Expect.equal h.Node.Published.Count 2 "both blocks"
+        sameRequestsAsV011 name h
+    }
+
+[<Tests>]
+let preferencesRootTests =
+    testSequenced
+    <| testList
+        "gloas proposer preferences root"
+        [
+            testT "preferences carry the dependent root of the v2 proposer duties" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[17UL] <- 4UL
+                    let r = start h Settings.Default None false
+                    do! h.RunSlots(0UL, 10UL)
+
+                    do!
+                        waitForLog r.Lines "proposer preferences" (fun () ->
+                            not (List.isEmpty (posts h "proposer_preferences")))
+
+                    do! h.RunSlots(11UL, 12UL)
+                    do! r.Stop()
+                    let v1, v2 = h.Node.ProposerDependentRootV1 2UL, h.Node.DependentRoot 2UL
+                    Expect.notEqual v1 v2 "the node's v1 and v2 roots differ"
+                    Expect.equal (preferenceRoots h) [ v2 ] "one message, with the v2 root"
+
+                    Expect.equal
+                        (h.Node.RequestCount "GET /eth/v2/validator/duties/proposer/")
+                        1
+                        "v2 duties asked once, for the epoch with the proposal"
+
+                    Expect.isGreaterThan
+                        (h.Node.RequestCount "GET /eth/v1/validator/duties/proposer/2")
+                        0
+                        "the duties still come from v1"
+                })
+
+            testT "a node without v2 proposer duties gets no preferences, with one warning" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[17UL] <- 4UL
+                    h.Node.ProposerDutiesV2Status <- Net.HttpStatusCode.NotFound
+                    let r = start h Settings.Default None false
+                    let warned () = r.Lines |> Seq.filter (fun l -> l.Contains "v2 proposer duties") |> Seq.length
+                    do! h.RunSlots(0UL, 9UL)
+                    do! waitForLog r.Lines "the warning" (fun () -> warned () > 0)
+                    do! h.RunSlots(10UL, 12UL)
+                    do! Task.Delay 200
+                    do! r.Stop()
+                    Expect.isEmpty (posts h "proposer_preferences") "no preferences without the v2 root"
+                    Expect.equal (warned ()) 1 "one warning"
+
+                    Expect.equal
+                        (h.Node.RequestCount "GET /eth/v2/validator/duties/proposer/")
+                        1
+                        "asked once, not each slot"
+                })
+
+            testT "refused preferences are not sent again until the dependent root changes" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[17UL] <- 4UL
+                    h.Node.PreferencesStatus <- Net.HttpStatusCode.BadRequest
+                    let r = start h Settings.Default None true
+                    let sent () = (posts h "proposer_preferences").Length
+                    do! h.RunSlots(0UL, 9UL)
+                    do! waitForLog r.Lines "the refused preferences" (fun () -> sent () > 0)
+                    do! h.RunSlots(10UL, 12UL)
+                    do! Task.Delay 200
+                    Expect.equal (sent ()) 1 "not sent again each slot"
+                    let before = h.Node.DependentRoot 2UL
+                    // A reorg: head events name new dependent roots, and the duties are fetched again.
+                    h.Node.Reorg()
+                    h.Node.EmitHead 12UL
+
+                    do!
+                        waitForLog r.Lines "the stale duties of epoch 2" (fun () ->
+                            r.Lines |> Seq.exists (fun l -> l.Contains "epoch 2: dependent root changed"))
+
+                    do! h.RunSlots(13UL, 13UL)
+                    do! waitForLog r.Lines "the preferences for the new root" (fun () -> sent () > 1)
+                    do! h.RunSlots(14UL, 15UL)
+                    do! Task.Delay 200
+                    do! r.Stop()
+
+                    Expect.equal
+                        (preferenceRoots h)
+                        [ before; h.Node.DependentRoot 2UL ]
+                        "sent again once, with the new root"
+                })
+
+            testT "Gloas not scheduled: the requests are those of v0.1.1" (fun () ->
+                preGloasRun (harness ()) "pre-gloas-not-scheduled.txt")
+
+            testT "the epochs before the Gloas fork: the requests are those of v0.1.1" (fun () ->
+                preGloasRun (gloasHarness 2UL) "pre-gloas-before-fork.txt")
+        ]

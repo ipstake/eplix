@@ -1135,6 +1135,13 @@ type BeaconClient
     member _.ProposerDuties(epoch: Epoch, ct) =
         get $"/eth/v1/validator/duties/proposer/{epoch}" Decoders.proposerDuties ct
 
+    /// GET /eth/v2/validator/duties/proposer/{epoch}: the duties of v1 under another dependent
+    /// root, the block before the previous epoch starts (compute_shuffling_dependent_slot),
+    /// which the proposer lookahead depends on and Gloas ProposerPreferences must carry. The v1
+    /// root is the block before the epoch itself starts.
+    member _.ProposerDutiesV2(epoch: Epoch, ct) =
+        get $"/eth/v2/validator/duties/proposer/{epoch}" Decoders.proposerDuties ct
+
     member _.AttestationData(slot: Slot, committeeIndex: CommitteeIndex, ct) =
         get
             $"/eth/v1/validator/attestation_data?slot={slot}&committee_index={committeeIndex}"

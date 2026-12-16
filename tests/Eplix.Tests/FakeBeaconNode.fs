@@ -268,6 +268,17 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
     /// True: a published envelope is not kept, so
     /// GET /eth/v1/beacon/execution_payload_envelopes/{block_id} answers 404 for it.
     member val EnvelopeLost = false with get, set
+
+    /// The status of GET /eth/v2/validator/duties/proposer/{epoch}; 404 for a node without it.
+    member val ProposerDutiesV2Status = HttpStatusCode.OK with get, set
+
+    /// The status of POST /eth/v1/validator/proposer_preferences.
+    member val PreferencesStatus = HttpStatusCode.OK with get, set
+
+    /// dependent_root of the v1 proposer duties: the block before the epoch starts, which head
+    /// events in the epoch name as current_duty_dependent_root. The v2 duties, as the attester
+    /// duties, name the block before the previous epoch starts (DependentRoot).
+    member this.ProposerDependentRootV1(epoch: Epoch) = this.DependentRoot(epoch + 1UL)
     /// BuilderConfig bodies of produceBlockV4, as JSON text.
     member _.BuilderConfigs = builderConfigs
     /// Eth-Builder-Url headers of published blocks.
@@ -808,13 +819,20 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                         resp.Content <- new StreamContent(stream)
                         resp.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue "text/event-stream"
                         return resp
-                    | "GET", [| "eth"; "v1"; "validator"; "duties"; "proposer"; epochText |] ->
+                    | "GET", [| "eth"; "v2"; "validator"; "duties"; "proposer"; _ |] when
+                        this.ProposerDutiesV2Status <> HttpStatusCode.OK
+                        ->
+                        return error this.ProposerDutiesV2Status "no such endpoint"
+                    | "GET", [| "eth"; ("v1" | "v2" as version); "validator"; "duties"; "proposer"; epochText |] ->
                         let epoch = UInt64.Parse epochText
+
+                        let root =
+                            if version = "v1" then this.ProposerDependentRootV1 epoch else this.DependentRoot epoch
 
                         return
                             json HttpStatusCode.OK (fun w ->
                                 w.WriteStartObject()
-                                w.WriteString("dependent_root", (this.DependentRoot epoch).Hex)
+                                w.WriteString("dependent_root", root.Hex)
                                 w.WriteBoolean("execution_optimistic", this.Sync.IsOptimistic || this.OptimisticDuties)
                                 w.WriteStartArray "data"
 
@@ -921,6 +939,11 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                                         (Codec.payloadAttestationDataValue d)
 
                                     w.WriteEndObject())
+                    | "POST", [| "eth"; "v1"; "validator"; "proposer_preferences" |] when
+                        this.PreferencesStatus <> HttpStatusCode.OK
+                        ->
+                        posts.Enqueue((path, body))
+                        return error this.PreferencesStatus "proposer preferences failed validation"
                     | "POST", [| "eth"; "v1"; "beacon"; "pool"; "payload_attestations" |]
                     | "POST", [| "eth"; "v1"; "validator"; ("proposer_preferences" | "builder_preferences") |] ->
                         posts.Enqueue((path, body))
