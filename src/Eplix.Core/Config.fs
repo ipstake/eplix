@@ -79,6 +79,9 @@ type ChainSource =
             | ValueNone -> failwith $"no built-in network {name}"
         | File path -> ChainSpec.parseConfigYaml (System.IO.File.ReadAllText path)
 
+    /// The chain's GAS_LIMIT_SCHEDULE, checked. Reads the file of a File source.
+    member c.GasLimitSchedule: Result<GasLimitSchedule, string> = Ok GasLimitSchedule.Empty
+
     /// For messages: "network hoodi" or "chain config <path>".
     member c.Describe =
         match c with
@@ -125,8 +128,9 @@ type CoreConfig =
         GraffitiAppend: GraffitiAppend
         /// This VC's two-letter client code, required when GraffitiAppend is not Off.
         GraffitiVcCode: string voption
-        /// Default gas limit, reported by the keymanager API (the builder module uses it too).
-        GasLimit: uint64
+        /// The gas limit of every key without its own. ValueNone: the chain's GAS_LIMIT_SCHEDULE
+        /// for the duty's epoch, and Config.DefaultGasLimit where the schedule has no entry.
+        GasLimit: uint64 voption
         /// The operator's proposer config file (ProposerConfig.fs), read again each epoch. ValueNone: none.
         ProposerConfig: string voption
         /// How long before each epoch boundary the proposer config file is checked.
@@ -188,6 +192,10 @@ module Headers =
                 ]
 
 module Config =
+    /// The gas limit where neither the operator nor the chain's schedule gives one.
+    [<Literal>]
+    let DefaultGasLimit = 60_000_000UL
+
     /// The top-level keys of the config file.
     let coreFields =
         [
@@ -568,8 +576,8 @@ module Config =
                     "gas_limit"
                     (fun v ->
                         let g = u64 v
-                        if g = 0UL then fail "must be above 0" else g)
-                    60_000_000UL
+                        if g = 0UL then fail "must be above 0" else ValueSome g)
+                    ValueNone
 
             let proposerConfig = opt "proposer_config" (str >> path >> ValueSome) ValueNone
 

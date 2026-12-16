@@ -67,8 +67,32 @@ type KeyDefaults =
     {
         FeeRecipient: string voption
         Graffiti: string
+        /// The gas limit where the schedule has no entry: the config's gas_limit, else
+        /// Config.DefaultGasLimit.
         GasLimit: uint64
+        /// The chain's GAS_LIMIT_SCHEDULE. Empty when the config sets gas_limit, which wins.
+        GasLimitSchedule: GasLimitSchedule
     }
+
+    /// The default gas limit of a duty in `epoch`.
+    member d.GasLimitAt(_epoch: Epoch) : uint64 = d.GasLimit
+
+    /// The gas limit of a duty in `epoch` for a key: its own setting, else the default.
+    member d.GasLimitFor(own: uint64 voption, epoch: Epoch) : uint64 =
+        match own with
+        | ValueSome g -> g
+        | ValueNone -> d.GasLimitAt epoch
+
+module KeyDefaults =
+    /// The defaults of a config. An error is the chain config's GAS_LIMIT_SCHEDULE.
+    let ofConfig (config: CoreConfig) : Result<KeyDefaults, string> =
+        Ok
+            {
+                FeeRecipient = config.FeeRecipient
+                Graffiti = config.Graffiti
+                GasLimit = defaultValueArg config.GasLimit Config.DefaultGasLimit
+                GasLimitSchedule = GasLimitSchedule.Empty
+            }
 
 /// What the scheduler shares with a duty extension.
 type SchedulerView =

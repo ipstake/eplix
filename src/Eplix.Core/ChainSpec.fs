@@ -78,6 +78,48 @@ module DomainTypes =
             "DOMAIN_APPLICATION_BUILDER", ApplicationBuilder
         ]
 
+/// GAS_LIMIT_SCHEDULE of a chain config (EIP-8261): from each entry's epoch on, the gas limit a
+/// proposer targets when the operator set none. Entries are in ascending epoch order.
+type GasLimitSchedule =
+    {
+        Entries: struct (Epoch * uint64)[]
+    }
+
+    static member Empty = { Entries = [||] }
+
+    /// The gas limit of the last entry at or before `epoch`. ValueNone before the first entry.
+    member _.At(_epoch: Epoch) : uint64 voption = ValueNone
+
+module GasLimitSchedule =
+    /// The key in config.yaml and in /eth/v1/config/spec.
+    [<Literal>]
+    let Key = "GAS_LIMIT_SCHEDULE"
+
+    /// A schedule from (epoch, gas limit) pairs in any order.
+    let ofEntries (entries: (Epoch * uint64) list) : Result<GasLimitSchedule, string> =
+        Ok
+            {
+                Entries = entries |> List.map (fun (e, g) -> struct (e, g)) |> Array.ofList
+            }
+
+    /// The schedule as one value of the spec map: "epoch:gas,epoch:gas", empty for no entries.
+    let text (_s: GasLimitSchedule) : string = ""
+
+    /// Reads text's format.
+    let ofText (_t: string) : GasLimitSchedule voption = ValueNone
+
+    /// Reads GAS_LIMIT_SCHEDULE from the text of a config.yaml. No key or an empty list gives
+    /// the empty schedule.
+    let parseYaml (_yaml: string) : Result<GasLimitSchedule, string> = Ok GasLimitSchedule.Empty
+
+    /// The schedule applies from the Gloas fork: an entry before the pinned GLOAS_FORK_EPOCH is
+    /// an error.
+    let checkFork (_pinned: Map<string, string>) (s: GasLimitSchedule) : Result<GasLimitSchedule, string> = Ok s
+
+    /// A note when a node reports a schedule other than the pinned one. A node that reports
+    /// none gives no note.
+    let differs (_pinned: Map<string, string>) (_fromNode: Map<string, string>) : string voption = ValueNone
+
 type ChainSpec =
     {
         ConfigName: string

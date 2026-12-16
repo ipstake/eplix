@@ -111,6 +111,8 @@ type VcOptions =
         Extensions: (CoreServices -> DutyExtension) list
         /// Selection hooks (as the Obol module sets them).
         Selections: SelectionHooks option
+        /// The chain's gas limit schedule in the key defaults.
+        GasLimitSchedule: GasLimitSchedule
     }
 
 let defaults =
@@ -125,6 +127,7 @@ let defaults =
         OnEpoch = fun _ _ _ -> Task.CompletedTask
         Extensions = []
         Selections = None
+        GasLimitSchedule = GasLimitSchedule.Empty
     }
 
 /// Starts the scheduler (with the Gloas duties when the spec schedules Gloas) over local keys.
@@ -176,6 +179,7 @@ let startVc (h: Harness) (o: VcOptions) =
             FeeRecipient = ValueSome feeHex
             Graffiti = "eplix"
             GasLimit = 60_000_000UL
+            GasLimitSchedule = o.GasLimitSchedule
         }
 
     let refresh (ct: CancellationToken) : Task =

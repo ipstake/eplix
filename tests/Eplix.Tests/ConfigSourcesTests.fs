@@ -60,7 +60,7 @@ let tests =
                     )
 
                 Expect.equal c.FeeRecipient (ValueSome(addr 0xabuy)) "fee recipient"
-                Expect.equal c.GasLimit 30_000_000UL "number from a string"
+                Expect.equal c.GasLimit (ValueSome 30_000_000UL) "number from a string"
                 Expect.isFalse c.UseEvents "boolean"
                 Expect.equal c.LogLevel LogLevel.Debug "--set"
                 Expect.equal c.LogFormat LogFormat.Json "log format"
@@ -215,7 +215,7 @@ let tests =
                     | Error es -> Expect.contains es "gas_limit: must be above 0" $"%A{es}"
 
                 match Config.parse (text "\"30000000\"") "/tmp" [] with
-                | Ok c -> Expect.equal c.GasLimit 30_000_000UL "above 0"
+                | Ok c -> Expect.equal c.GasLimit (ValueSome 30_000_000UL) "above 0"
                 | Error es -> failtestf "%A" es
 
                 match ConfigSources.fromFlags [ "gas-limit", "0" ] with

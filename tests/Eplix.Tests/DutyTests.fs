@@ -623,6 +623,7 @@ let tests =
                                         FeeRecipient = ValueSome "0x00000000000000000000000000000000000000aa"
                                         Graffiti = "eplix"
                                         GasLimit = 1UL
+                                        GasLimitSchedule = GasLimitSchedule.Empty
                                     }
                             }
                         )
