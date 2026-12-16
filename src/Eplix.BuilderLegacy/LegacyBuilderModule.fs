@@ -94,8 +94,9 @@ type Registrations(core: CoreServices, settings: Settings) =
 
     let builderOn (s: KeySettings) = defaultValueArg s.BuilderEnabled settings.Enabled
 
-    /// What a key registers in `epoch`. A registration serves the proposals from now until the
-    /// next one, an epoch later, so the default gas limit is that of the epoch it is sent in.
+    /// What a key registers in `epoch`, the epoch the registration is sent in. The chain's gas
+    /// limit schedule starts at the Gloas fork, where registrations end, so on a real chain the
+    /// default here is never a scheduled value.
     let wanted (epoch: Epoch) (k: RegisteredKey) : Wanted voption =
         let s = k.Settings
 

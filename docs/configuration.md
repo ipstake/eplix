@@ -77,7 +77,7 @@ For each field of a key, the first value set wins: the file's entry for the key,
 
 The gas limit of a key is the target it signs in its proposer preferences (from Gloas on) and in its validator registrations (`builder_legacy`, before Gloas), and the value the keymanager API's GET `gas_limit` reports. The first of these that is set wins: the proposer config file's entry for the key, the keymanager API's value for the key, the file's `default_config`, the config's `gas_limit`. A value set at any of these levels holds at every epoch.
 
-Without one, the default comes from the chain's `GAS_LIMIT_SCHEDULE` (EIP-8261), a list of `EPOCH` and `GAS_LIMIT` entries in the chain config. A duty uses the last entry at or before its own epoch, and 60000000 before the first entry. The epoch is the duty's, not the clock's: preferences signed in epoch 9 for a slot of epoch 10 use the entry of epoch 10. A registration uses the epoch it is sent in, since it serves the proposals until the next registration, an epoch later. The keymanager API reports the value of the current epoch.
+Without one, the default comes from the chain's `GAS_LIMIT_SCHEDULE` (EIP-8261), a list of `EPOCH` and `GAS_LIMIT` entries in the chain config. A duty uses the last entry at or before its own epoch, and 60000000 before the first entry. The epoch is the duty's, not the clock's: preferences signed in epoch 9 for a slot of epoch 10 use the entry of epoch 10. Validator registrations never carry a scheduled value: the schedule starts at the Gloas fork, where registrations end. The keymanager API reports the value of the current epoch.
 
 The built-in networks carry their published schedules: Hoodi 200000000 from epoch 143616, Sepolia 200000000 from epoch 353024. Mainnet publishes none, so its default stays 60000000 at every epoch. A `chain_config` file's schedule is read the same way:
 
@@ -87,7 +87,7 @@ GAS_LIMIT_SCHEDULE:
     GAS_LIMIT: 200000000
 ```
 
-As in Lighthouse, the schedule applies from the Gloas fork. An entry before `GLOAS_FORK_EPOCH`, two entries for one epoch or a gas limit of 0 stop the start, and `eplix check` reports them. On a chain with a schedule the start logs the default: `default gas limit: 60000000, from epoch 143616 200000000`.
+As in Lighthouse, the schedule applies from the Gloas fork. An entry before `GLOAS_FORK_EPOCH`, two entries for one epoch or a gas limit of 0 stop the start, and `eplix check` reports them. On a chain with a schedule the start logs the default: `default gas limit: 60000000, from epoch 143616 200000000`. A `chain_config` file that started 0.1.1, which skipped the schedule, can fail the start now: an entry before Gloas, a repeated epoch, a gas limit of 0, or YAML the reader does not accept (a quoted or indented key, an entry without exactly `EPOCH` and `GAS_LIMIT`). Run `eplix check` with the new binary before upgrading.
 
 The schedule is not part of the start-up check against the beacon nodes: not every node serves it in `/eth/v1/config/spec`, and it only sets a default that `gas_limit` overrides. A node that does not report it passes. A node that reports another schedule passes with a warning at start, and the VC keeps the pinned one.
 
