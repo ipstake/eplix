@@ -82,7 +82,8 @@ type private Running =
 /// The scheduler with the Gloas duties (and the builder module when given), local keys 0 to 7
 /// behind `wrap` of the local backend, with `feeRecipient` as the core default fee recipient.
 /// A key `hold` names waits in DoppelgangerWait instead of going active.
-let private startHeld
+let private startOn
+    (nodesOf: Harness -> BeaconNodes)
     (hold: PubKey -> bool)
     (wrap: Backend -> Backend)
     (feeRecipient: string voption)
@@ -91,9 +92,7 @@ let private startHeld
     (builders: Eplix.Builder.BuilderModule.Settings option)
     (useEvents: bool)
     =
-    let http = new HttpClient(h.Node, false)
-    let beacon = BeaconClient(http, Uri "http://bn.test", TimeSpan.FromSeconds 5.0)
-    let nodes = BeaconNodes([ beacon ], 1, h.Time, Log.none)
+    let nodes = nodesOf h
 
     let db =
         match SlashingDb.Open(new FileMarkFile(Path.Combine(tempDir (), "s.db")), gvr) with
@@ -208,6 +207,41 @@ let private startHeld
         Registry = registry
         Cts = cts
     }
+
+let private oneNode (h: Harness) =
+    let http = new HttpClient(h.Node, false)
+    let beacon = BeaconClient(http, Uri "http://bn.test", TimeSpan.FromSeconds 5.0)
+    BeaconNodes([ beacon ], 1, h.Time, Log.none)
+
+let private startHeld = startOn oneNode
+
+/// A second fake node with the validators, proposals and fork epoch of the harness's node.
+let private secondNode (h: Harness) =
+    let n = new FakeBeaconNode(genesisTime, secondsPerSlot, slotsPerEpoch)
+    n.GloasEpoch <- h.Node.GloasEpoch
+
+    for v in h.Node.Validators do
+        n.AddValidator(v.PubKey, v.Status) |> ignore
+
+    for KeyValue(slot, index) in h.Node.Proposals do
+        n.Proposals[slot] <- index
+
+    n
+
+/// The harness's node and `second`, in that config order, each with `timeout` seconds per request.
+let private twoNodes (second: FakeBeaconNode) (timeout: float) (broadcast: BroadcastTopic) (h: Harness) =
+    let client (n: FakeBeaconNode) (host: string) =
+        BeaconClient(new HttpClient(n, false), Uri $"http://{host}.test", TimeSpan.FromSeconds timeout)
+
+    BeaconNodes([ client h.Node "bn"; client second "bn2" ], 1, h.Time, Log.none, broadcast = broadcast)
+
+/// `start` on the harness's node and a second one that `prepare` sets up.
+let private startTwo (timeout: float) (broadcast: BroadcastTopic) (prepare: FakeBeaconNode -> unit) (h: Harness) =
+    let second = secondNode h
+    prepare second
+
+    second,
+    startOn (twoNodes second timeout broadcast) (fun _ -> false) id (ValueSome feeHex) h Settings.Default None false
 
 let private startWrapped = startHeld (fun _ -> false)
 
@@ -1322,5 +1356,545 @@ let tests =
                     Expect.isTrue
                         (h.Node.Submissions |> Seq.exists (fun s -> s.ConsensusVersion = "gloas"))
                         "Gloas attestations"
+                })
+        ]
+
+/// The outcome of the self-built envelope of `slot`: published, or the reason the proposal failed.
+let private envelopeOutcome (r: Running) (slot: Slot) =
+    r.Gloas.Events
+    |> Seq.tryPick (fun e ->
+        match e with
+        | EnvelopePublished(s, _) when s = slot -> Some(Ok())
+        | ProposalFailed(s, why) when s = slot -> Some(Error why)
+        | _ -> None)
+
+/// Moves the clock on in steps of 250 ms, not past `limit`, until `cond` holds.
+let private stepUntil (h: Harness) (r: Running) (what: string) (limit: DateTimeOffset) (cond: unit -> bool) =
+    task {
+        let sw = Diagnostics.Stopwatch.StartNew()
+
+        while not (cond ()) && sw.Elapsed < TimeSpan.FromSeconds 20.0 do
+            if h.Time.GetUtcNow() < limit then
+                h.Time.Advance(TimeSpan.FromMilliseconds 250.0)
+
+            do! Task.Delay 20
+
+        if not (cond ()) then
+            failtestf "timed out waiting for %s; log:\n%s" what (String.Join("\n", r.Lines))
+    }
+
+/// Counts eplix_duties_missed for the duty "block" while it lives.
+type private BlockMisses() =
+    let count = [| 0L |]
+    let listener = new Diagnostics.Metrics.MeterListener()
+
+    do
+        listener.InstrumentPublished <-
+            fun i l ->
+                if i.Meter.Name = Metrics.MeterName && i.Name = "eplix_duties_missed" then
+                    l.EnableMeasurementEvents i
+
+        listener.SetMeasurementEventCallback<int64>(fun _ v tags _ ->
+            for t in tags do
+                if t.Key = "duty" && string t.Value = "block" then
+                    Interlocked.Add(&count[0], v) |> ignore)
+
+        listener.Start()
+
+    member _.Count = Interlocked.Read &count[0]
+
+    interface IDisposable with
+        member _.Dispose() = listener.Dispose()
+
+let private envelopeGets (h: Harness) = h.Node.RequestCount "GET /eth/v1/beacon/execution_payload_envelopes/0x"
+
+/// Runs up to slot 10, whose proposer is key 3, and holds the node's answer to the envelope
+/// POST until the returned source is set. Returns once the node has the POST.
+let private startHeldEnvelopeOn (run: Harness -> Running) (h: Harness) =
+    task {
+        addValidators h
+        h.Node.Proposals[10UL] <- 3UL
+        let reply = TaskCompletionSource()
+        h.Node.EnvelopeReply <- fun () -> reply.Task
+        let r = run h
+        do! h.RunSlots(0UL, 9UL)
+        advanceTo h (h.SlotDue 10UL + TimeSpan.FromMilliseconds 1.0)
+        do! waitForLog r.Lines "the envelope of slot 10" (fun () -> h.Node.PublishedEnvelopes.Count > 0)
+        return r, reply
+    }
+
+let private startHeldEnvelope = startHeldEnvelopeOn (fun h -> start h Settings.Default None false)
+
+[<Tests>]
+let envelopePublishTests =
+    testSequenced
+    <| testList
+        "gloas envelope publish"
+        [
+            testT "an envelope the node answers too late for, but holds, is not a failed proposal" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    let! r, reply = startHeldEnvelope h
+
+                    do!
+                        stepUntil h r "the envelope's outcome" (h.Clock.SlotStart 12UL) (fun () ->
+                            (envelopeOutcome r 10UL).IsSome)
+
+                    reply.SetResult()
+                    do! r.Stop()
+                    Expect.equal (envelopeOutcome r 10UL) (Some(Ok())) "published, not a failed proposal"
+                    Expect.isGreaterThan (envelopeGets h) 0 "the node was asked for the envelope"
+
+                    Expect.isFalse
+                        (r.Lines |> Seq.exists (fun l -> l.Contains "slot 10: proposal" && l.Contains "failed"))
+                        "no failure logged"
+
+                    Expect.isTrue
+                        (r.Lines
+                         |> Seq.exists (fun l -> l.Contains "slot 10" && l.Contains "the node holds the envelope"))
+                        "a warning names the late answer"
+                })
+
+            testT "an envelope the node never holds is a failed proposal, after a check" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    h.Node.EnvelopeLost <- true
+                    use misses = new BlockMisses()
+                    let! r, reply = startHeldEnvelope h
+
+                    do!
+                        stepUntil h r "the envelope's outcome" (h.Clock.SlotStart 12UL) (fun () ->
+                            (envelopeOutcome r 10UL).IsSome)
+
+                    reply.SetResult()
+                    do! r.Stop()
+
+                    match envelopeOutcome r 10UL with
+                    | Some(Error why) -> Expect.stringContains why "publish envelope: timeout" "reason"
+                    | other -> failtestf "expected a failed proposal, got %A" other
+
+                    Expect.isGreaterThan (envelopeGets h) 0 "the node was asked for the envelope first"
+                    Expect.equal misses.Count 1L "counted as a missed block"
+                })
+
+            testT "an envelope the node refuses fails the proposal at once" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    addValidators h
+                    h.Node.Proposals[10UL] <- 3UL
+                    h.Node.EnvelopeStatus <- Net.HttpStatusCode.BadRequest
+                    use misses = new BlockMisses()
+                    let r = start h Settings.Default None false
+                    let! why = proposalFails h r 10UL 10UL
+                    do! r.Stop()
+                    Expect.stringContains why "publish envelope: HTTP 400" "reason"
+                    Expect.equal (envelopeGets h) 0 "no check after a refusal"
+                    Expect.isLessThan (h.Time.GetUtcNow()) (h.Clock.SlotStart 11UL) "failed within the slot"
+                    Expect.equal misses.Count 1L "counted as a missed block"
+                })
+        ]
+
+let private preferenceRoots (h: Harness) =
+    posts h "proposer_preferences"
+    |> List.collect jsonItems
+    |> List.map (fun x ->
+        (Codec.proposerPreferencesOf (SszJson.read Schemas.Gloas.proposerPreferences (x.GetProperty "message")))
+            .DependentRoot)
+
+/// Requests of the proposal flow: proposer duties, block production and publishing, envelopes,
+/// and what a proposer tells nodes and builders ahead.
+let private proposalFlow (line: string) =
+    [
+        "/duties/proposer/"
+        "/validator/blocks/"
+        "/beacon/blocks"
+        "/beacon/blinded_blocks"
+        "execution_payload"
+        "proposer_preferences"
+        "builder_preferences"
+        "prepare_beacon_proposer"
+        "register_validator"
+    ]
+    |> List.exists line.Contains
+
+/// The requests the node got, "METHOD path?query", in arrival order.
+let private requestLog (h: Harness) =
+    [
+        for r in h.Node.Recorded -> if r.Query = "" then $"{r.Method} {r.Path}" else $"{r.Method} {r.Path}?{r.Query}"
+    ]
+
+/// `a` without the items of `b`, each as often as `b` holds it.
+let private without (b: string list) (a: string list) =
+    let left = Collections.Generic.Dictionary<string, int>()
+
+    for x in b do
+        left[x] <-
+            (match left.TryGetValue x with
+             | true, n -> n + 1
+             | _ -> 1)
+
+    a
+    |> List.filter (fun x ->
+        match left.TryGetValue x with
+        | true, n when n > 0 ->
+            left[x] <- n - 1
+            false
+        | _ -> true)
+
+/// Compares the node's requests, queries included, with the log recorded from v0.1.1 (commit
+/// 47eebb2f) in tests/fixtures/requests/: the same requests but for `added`, and the proposal
+/// requests in the same order. EPLIX_RECORD_REQUESTS=1 writes the log instead; only on a
+/// build of v0.1.1's sources, for a change of the test itself.
+let private sameRequestsAsV011 (name: string) (added: string list) (h: Harness) =
+    let file = Path.Combine(fixtures, "requests", name)
+    let actual = requestLog h
+
+    if Environment.GetEnvironmentVariable "EPLIX_RECORD_REQUESTS" = "1" then
+        File.WriteAllLines(file, actual)
+
+    let recorded = List.ofArray (File.ReadAllLines file)
+
+    Expect.equal
+        (actual |> List.filter proposalFlow |> List.filter (fun x -> not (List.contains x added)))
+        (recorded |> List.filter proposalFlow)
+        "the proposal requests of v0.1.1, in the same order"
+
+    Expect.equal (actual |> without recorded |> List.sort) (List.sort added) "requests added"
+    Expect.isEmpty (recorded |> without actual) "no request dropped"
+    Expect.isTrue (actual |> List.exists (fun x -> x.Contains "/eth/v3/validator/blocks/")) "proposed"
+
+/// Two epochs with proposals at slots 4 and 10, then the request log against the recorded one.
+let private preGloasRun (h: Harness) (name: string) =
+    task {
+        addValidators h
+        h.Node.Proposals[4UL] <- 5UL
+        h.Node.Proposals[10UL] <- 3UL
+        let r = start h Settings.Default None false
+        do! runProposals h r 15UL (fun () -> h.Node.Published.Count)
+        do! Task.Delay 300
+        do! r.Stop()
+        Expect.equal h.Node.Published.Count 2 "both blocks"
+        sameRequestsAsV011 name [] h
+        let log = requestLog h
+
+        Expect.isFalse
+            (log |> List.exists (fun x -> x.Contains "/eth/v2/validator/duties/proposer"))
+            "no v2 proposer duties"
+
+        Expect.isFalse (log |> List.exists (fun x -> x.Contains "proposer_preferences")) "no preferences"
+    }
+
+[<Tests>]
+let preferencesRootTests =
+    testSequenced
+    <| testList
+        "gloas proposer preferences root"
+        [
+            testT "preferences carry the dependent root of the v2 proposer duties" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[17UL] <- 4UL
+                    let r = start h Settings.Default None false
+                    do! h.RunSlots(0UL, 10UL)
+
+                    do!
+                        waitForLog r.Lines "proposer preferences" (fun () ->
+                            not (List.isEmpty (posts h "proposer_preferences")))
+
+                    do! h.RunSlots(11UL, 12UL)
+                    do! r.Stop()
+                    let v1, v2 = h.Node.ProposerDependentRootV1 2UL, h.Node.DependentRoot 2UL
+                    Expect.notEqual v1 v2 "the node's v1 and v2 roots differ"
+                    Expect.equal (preferenceRoots h) [ v2 ] "one message, with the v2 root"
+
+                    Expect.equal
+                        (h.Node.RequestCount "GET /eth/v2/validator/duties/proposer/")
+                        1
+                        "v2 duties asked once, for the epoch with the proposal"
+
+                    Expect.isGreaterThan
+                        (h.Node.RequestCount "GET /eth/v1/validator/duties/proposer/2")
+                        0
+                        "the duties still come from v1"
+                })
+
+            testT "a node without v2 proposer duties gets no preferences, with one warning" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[17UL] <- 4UL
+                    h.Node.ProposerDutiesV2Status <- Net.HttpStatusCode.NotFound
+                    let r = start h Settings.Default None false
+                    let warned () = r.Lines |> Seq.filter (fun l -> l.Contains "v2 proposer duties") |> Seq.length
+                    do! h.RunSlots(0UL, 9UL)
+                    do! waitForLog r.Lines "the warning" (fun () -> warned () > 0)
+                    do! h.RunSlots(10UL, 12UL)
+                    do! Task.Delay 200
+                    do! r.Stop()
+                    Expect.isEmpty (posts h "proposer_preferences") "no preferences without the v2 root"
+                    Expect.equal (warned ()) 1 "one warning"
+
+                    Expect.equal
+                        (h.Node.RequestCount "GET /eth/v2/validator/duties/proposer/")
+                        1
+                        "asked once, not each slot"
+                })
+
+            testT "refused preferences are tried three times per root, then again for a new root" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[17UL] <- 4UL
+                    h.Node.PreferencesStatus <- Net.HttpStatusCode.BadRequest
+                    let r = start h Settings.Default None true
+                    let sent () = (posts h "proposer_preferences").Length
+                    do! h.RunSlots(0UL, 8UL)
+                    do! waitForLog r.Lines "the refused preferences" (fun () -> sent () > 0)
+
+                    // A 400 may be a gossip IGNORE that passes later: tries in slots 8, 10 and 12.
+                    for s in 9UL .. 15UL do
+                        do! h.RunSlots(s, s)
+                        do! Task.Delay 60
+
+                    Expect.equal (sent ()) 3 "three tries, not one per slot and not one for good"
+                    let before = h.Node.DependentRoot 2UL
+                    // A reorg: head events name new dependent roots, and the duties are fetched again.
+                    h.Node.Reorg()
+                    h.Node.EmitHead 15UL
+
+                    do!
+                        waitForLog r.Lines "the stale duties of epoch 2" (fun () ->
+                            r.Lines |> Seq.exists (fun l -> l.Contains "epoch 2: dependent root changed"))
+
+                    do! h.RunSlots(16UL, 16UL)
+                    do! waitForLog r.Lines "the preferences for the new root" (fun () -> sent () > 3)
+                    do! Task.Delay 200
+                    do! r.Stop()
+
+                    Expect.equal
+                        (preferenceRoots h)
+                        [ before; before; before; h.Node.DependentRoot 2UL ]
+                        "sent again with the new root"
+                })
+
+            testT "Gloas not scheduled: the requests are those of v0.1.1" (fun () ->
+                preGloasRun (harness ()) "pre-gloas-not-scheduled.txt")
+
+            testT "the epochs before the Gloas fork: the requests are those of v0.1.1" (fun () ->
+                preGloasRun (gloasHarness 2UL) "pre-gloas-before-fork.txt")
+        ]
+
+[<Tests>]
+let envelopeTwoNodeTests =
+    testSequenced
+    <| testList
+        "gloas envelope publish, two nodes"
+        [
+            testT "an envelope publish that fails over does not start a new full wait" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    let second = ref None
+
+                    // One node at a time, 1 s per request: the publish waits until a sixth of
+                    // the slot before the slot ends, 5 s into the 6 s slot.
+                    let run (h: Harness) =
+                        let n, r =
+                            startTwo
+                                1.0
+                                BroadcastTopic.None
+                                (fun n ->
+                                    n.EnvelopeReply <- h.Node.EnvelopeReply
+                                    n.EnvelopeLost <- true)
+                                h
+
+                        second.Value <- Some n
+                        r
+
+                    h.Node.EnvelopeLost <- true
+                    let! r, reply = startHeldEnvelopeOn run h
+                    let n = second.Value.Value
+                    advanceTo h (h.Clock.SlotStart 11UL - TimeSpan.FromMilliseconds 990.0)
+                    do! waitForLog r.Lines "the second node's turn" (fun () -> n.PublishedEnvelopes.Count > 0)
+                    // The second send has the request timeout left, not another 3 s.
+                    advanceTo h (h.Clock.SlotStart 11UL + TimeSpan.FromMilliseconds 200.0)
+                    let sw = Diagnostics.Stopwatch.StartNew()
+
+                    while (envelopeOutcome r 10UL).IsNone && sw.Elapsed < TimeSpan.FromSeconds 5.0 do
+                        do! Task.Delay 20
+
+                    let outcome = envelopeOutcome r 10UL
+                    reply.SetResult()
+                    do! r.Stop()
+
+                    match outcome with
+                    | Some(Error why) -> Expect.stringContains why "timeout" "reason"
+                    | other -> failtestf "expected a failed proposal 200 ms into the next slot, got %A" other
+                })
+
+            testT "the envelope check does not wait for a node that gives no answer" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    let never = TaskCompletionSource()
+
+                    // The first node takes the envelope but never answers the question for it.
+                    h.Node.Delay <-
+                        fun path ->
+                            if path.StartsWith "/eth/v1/beacon/execution_payload_envelopes/" then
+                                never.Task
+                            else
+                                Task.CompletedTask
+
+                    let run (h: Harness) =
+                        snd (startTwo 5.0 BroadcastTopic.All (fun n -> n.EnvelopeReply <- h.Node.EnvelopeReply) h)
+
+                    let! r, reply = startHeldEnvelopeOn run h
+                    let sw = Diagnostics.Stopwatch.StartNew()
+
+                    do!
+                        stepUntil h r "the envelope's outcome" (h.Clock.SlotStart 12UL) (fun () ->
+                            (envelopeOutcome r 10UL).IsSome)
+
+                    let took = sw.Elapsed
+                    reply.SetResult()
+                    never.SetResult()
+                    do! r.Stop()
+                    Expect.equal (envelopeOutcome r 10UL) (Some(Ok())) "the second node holds it"
+                    Expect.isLessThan took (TimeSpan.FromSeconds 3.0) "not held for the first node's request timeout"
+                })
+        ]
+
+let private v2Gets (n: FakeBeaconNode) = n.RequestCount "GET /eth/v2/validator/duties/proposer/"
+
+let private v2Warnings (r: Running) =
+    r.Lines
+    |> Seq.filter (fun l -> l.StartsWith "WARN" && l.Contains "v2 proposer duties")
+    |> Seq.length
+
+[<Tests>]
+let preferencesRetryTests =
+    testSequenced
+    <| testList
+        "gloas proposer preferences retries"
+        [
+            testT "a 400 from one node and another error from the other is not a refusal" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[17UL] <- 4UL
+                    h.Node.PreferencesStatus <- Net.HttpStatusCode.BadRequest
+
+                    let _, r =
+                        startTwo
+                            5.0
+                            BroadcastTopic.All
+                            (fun n -> n.Fail <- fun p -> p.EndsWith "proposer_preferences")
+                            h
+
+                    for s in 0UL .. 13UL do
+                        do! h.RunSlots(s, s)
+                        do! Task.Delay 60
+
+                    do! r.Stop()
+
+                    Expect.isGreaterThan
+                        (posts h "proposer_preferences").Length
+                        3
+                        "sent again each slot while a node may still take them"
+
+                    Expect.isFalse
+                        (r.Lines |> Seq.exists (fun l -> l.Contains "proposer preferences for slots 17 refused"))
+                        "not counted as refused"
+                })
+
+            testT "no v2 is not kept for the epoch when another node only failed" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[17UL] <- 4UL
+                    // The first node fails, the second has no v2 endpoint.
+                    h.Node.ProposerDutiesV2Status <- Net.HttpStatusCode.InternalServerError
+
+                    let _, r =
+                        startTwo
+                            5.0
+                            BroadcastTopic.All
+                            (fun n -> n.ProposerDutiesV2Status <- Net.HttpStatusCode.NotFound)
+                            h
+
+                    do! h.RunSlots(0UL, 8UL)
+                    do! waitForLog r.Lines "the first v2 call" (fun () -> v2Gets h.Node > 0)
+                    do! Task.Delay 100
+                    Expect.isEmpty (posts h "proposer_preferences") "no preferences yet"
+                    h.Node.ProposerDutiesV2Status <- Net.HttpStatusCode.OK
+
+                    for s in 9UL .. 13UL do
+                        do! h.RunSlots(s, s)
+                        do! Task.Delay 60
+
+                    do! r.Stop()
+                    Expect.equal (preferenceRoots h) [ h.Node.DependentRoot 2UL ] "sent once the first node answers"
+                })
+
+            testT "no v2 is asked again in the next epoch" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[20UL] <- 4UL
+                    // A node before its fork upgrade: no v2 for the fork epoch during the epoch before.
+                    h.Node.ProposerDutiesV2Status <- Net.HttpStatusCode.NotFound
+                    let r = start h Settings.Default None false
+                    do! h.RunSlots(0UL, 15UL)
+                    do! Task.Delay 100
+                    Expect.equal (v2Gets h.Node) 1 "asked once in the epoch before the fork"
+                    h.Node.ProposerDutiesV2Status <- Net.HttpStatusCode.OK
+
+                    for s in 16UL .. 17UL do
+                        do! h.RunSlots(s, s)
+                        do! Task.Delay 60
+
+                    do! r.Stop()
+                    Expect.equal (preferenceRoots h) [ h.Node.DependentRoot 2UL ] "sent in the fork epoch"
+                    Expect.equal (v2Warnings r) 1 "one warning"
+                })
+
+            testT "a failing v2 call is warned once per epoch and not repeated each slot" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[17UL] <- 4UL
+                    h.Node.ProposerDutiesV2Status <- Net.HttpStatusCode.InternalServerError
+                    let r = start h Settings.Default None false
+
+                    for s in 0UL .. 15UL do
+                        do! h.RunSlots(s, s)
+                        do! Task.Delay 60
+
+                    do! r.Stop()
+                    Expect.equal (v2Warnings r) 1 "one warning in the epoch"
+                    // Slots 8 to 15: tries after 1, 2 and 4 slots, not 8 of them.
+                    Expect.isGreaterThan (v2Gets h.Node) 1 "tried again"
+                    Expect.isLessThan (v2Gets h.Node) 6 "with growing pauses"
+                    Expect.isEmpty (posts h "proposer_preferences") "no preferences without the v2 root"
+                })
+
+            testT "a proposal in the fork epoch: the epoch before adds one request to v0.1.1's" (fun () ->
+                task {
+                    let h = gloasHarness 2UL
+                    addValidators h
+                    h.Node.Proposals[4UL] <- 5UL
+                    h.Node.Proposals[10UL] <- 3UL
+                    h.Node.Proposals[17UL] <- 4UL
+                    let r = start h Settings.Default None false
+                    do! runProposals h r 15UL (fun () -> h.Node.Published.Count)
+                    do! Task.Delay 300
+                    do! r.Stop()
+                    Expect.equal h.Node.Published.Count 2 "both blocks before the fork"
+                    Expect.equal (posts h "proposer_preferences").Length 1 "the preferences v0.1.1 sent too"
+
+                    sameRequestsAsV011
+                        "gloas-proposal-in-fork-epoch.txt"
+                        [ "GET /eth/v2/validator/duties/proposer/2" ]
+                        h
                 })
         ]

@@ -43,6 +43,23 @@ type GloasEvent =
     | ProposalFailed of slot: Slot * reason: string
     | PreferencesSent of slots: Slot list
 
+/// What the Gloas duties know of the v2 proposer duties of one proposal epoch.
+type internal V2Duties =
+    {
+        /// The scheduler's v1 duties the answer belongs to. The scheduler fetches them again
+        /// when the dependent root changes, and a new answer of it starts over.
+        For: Duties<ProposerDuty>
+        /// The clock's epoch of the last try. A failure or a missing endpoint is forgotten when
+        /// it changes; an answer is kept.
+        AskedIn: Epoch
+        Answer: Duties<ProposerDuty> voption
+        /// Every node asked answered 404 or 405: not asked again in AskedIn.
+        Missing: bool
+        /// Failed tries in AskedIn, and the first slot of the next one.
+        Fails: int
+        NextTry: Slot
+    }
+
 module Gloas =
     /// BUILDER_INDEX_SELF_BUILD (beacon-chain.md).
     let selfBuild = UInt64.MaxValue
@@ -110,6 +127,13 @@ type GloasDuties(core: CoreServices, settings: Settings) =
     let ptcGate = new SemaphoreSlim(1, 1)
     let available = Dictionary<Slot, TaskCompletionSource>()
     let preferencesSent = HashSet<struct (Slot * Root)>()
+    /// Preferences every node refused with 400, by slot and dependent root: the tries so far
+    /// and the first slot of the next one. A 400 may be a gossip IGNORE that passes later (the
+    /// dependent block not seen yet, the proposer not known yet), so there are `preferenceTries`.
+    let preferencesRefused = Dictionary<struct (Slot * Root), struct (int * Slot)>()
+    let preferenceTries = 3
+    let preferenceDuties = Dictionary<Epoch, V2Duties>()
+    let mutable v2Warned = false
     let missingFeeRecipient = HashSet<PubKey>()
     let events = RecentQueue<GloasEvent>(RecentQueue.Kept)
     // One PrepareEpochs run at a time: the scheduler starts one per slot, and a slow signer must
@@ -396,21 +420,131 @@ type GloasDuties(core: CoreServices, settings: Settings) =
 
     // ---- Proposer preferences ----
 
+    /// The v2 proposer duties of `epoch` for the scheduler's `duties`, asked once per answer of
+    /// the scheduler's. ValueNone while there is none: every node asked answered 404 or 405 (no
+    /// v2 endpoint; warned once, asked again when the clock's epoch changes), or the call failed
+    /// (one warning per clock epoch; asked again after 1, 2 and 4 slots, then every 8).
+    let v2Duties (epoch: Epoch) (duties: Duties<ProposerDuty>) (now: Slot) (ct: CancellationToken) =
+        task {
+            let clockEpoch = spec.EpochOf now
+
+            let state =
+                lock gate (fun () ->
+                    match preferenceDuties.TryGetValue epoch with
+                    | true, s when obj.ReferenceEquals(s.For, duties) && (s.Answer.IsSome || s.AskedIn = clockEpoch) ->
+                        ValueSome s
+                    | _ -> ValueNone)
+
+            match state with
+            | ValueSome s when s.Answer.IsSome || s.Missing || now < s.NextTry -> return s.Answer
+            | _ ->
+                let fails =
+                    match state with
+                    | ValueSome s -> s.Fails
+                    | ValueNone -> 0
+                // Each node's answer: the call itself returns one node's error only.
+                let answers = ConcurrentQueue<Result<Duties<ProposerDuty>, ApiError>>()
+
+                let ask (b: BeaconClient) =
+                    task {
+                        let! r = b.ProposerDutiesV2(epoch, ct)
+                        answers.Enqueue r
+                        return r
+                    }
+
+                let keep (s: V2Duties) = lock gate (fun () -> preferenceDuties[epoch] <- s)
+
+                let fresh =
+                    {
+                        For = duties
+                        AskedIn = clockEpoch
+                        Answer = ValueNone
+                        Missing = false
+                        Fails = 0
+                        NextTry = 0UL
+                    }
+
+                match! nodes.CallPreferring(ask, (fun d -> not d.ExecutionOptimistic), NodeRole.Duties) with
+                | Ok v2 ->
+                    keep { fresh with Answer = ValueSome v2 }
+                    return ValueSome v2
+                | Error last ->
+                    let failures =
+                        answers
+                        |> Seq.choose (fun r ->
+                            match r with
+                            | Error(ApiError.Http((404 | 405), _)) -> None
+                            | Error e -> Some e
+                            | Ok _ -> None)
+                        |> List.ofSeq
+
+                    if failures.IsEmpty && not answers.IsEmpty then
+                        keep { fresh with Missing = true }
+
+                        if not v2Warned then
+                            v2Warned <- true
+
+                            log.Warn
+                                $"epoch {epoch}: no beacon node serves the v2 proposer duties (GET /eth/v2/validator/duties/proposer), which name the dependent root of proposer preferences; none are sent, and builders' bids for this VC's slots are ignored. Asked again each epoch"
+                    else
+                        let e = if failures.IsEmpty then last else failures.Head
+                        let pause = 1UL <<< min fails 3
+
+                        keep
+                            { fresh with
+                                Fails = fails + 1
+                                NextTry = now + pause
+                            }
+
+                        if fails = 0 then
+                            log.Warn
+                                $"epoch {epoch}: v2 proposer duties: {e.Describe}; no proposer preferences for the epoch until a node answers"
+                        else
+                            log.Debug $"epoch {epoch}: v2 proposer duties, try {fails + 1}: {e.Describe}"
+
+                    return ValueNone
+        }
+
     /// ProposerPreferences for the future proposal slots of `epoch` (validator.md, "Broadcasting
-    /// SignedProposerPreferences"): once per slot and dependent root.
+    /// SignedProposerPreferences"): once per slot and dependent root. The root is the one of the
+    /// v2 proposer duties (get_shuffling_dependent_root): nodes reject a later block, such as the
+    /// v1 root (p2p-interface.md, validate_proposer_preferences_gossip). The slots and keys
+    /// are the scheduler's, from v1, and v2 is asked only while a proposal is ahead.
     let sendPreferences (view: SchedulerView) (epoch: Epoch) (ct: CancellationToken) =
         task {
-            match view.ProposerDuties epoch with
-            | ValueNone -> ()
-            | ValueSome duties ->
-                let now = defaultValueArg clock.CurrentSlot 0UL
+            let now = defaultValueArg clock.CurrentSlot 0UL
 
+            let ahead =
+                match view.ProposerDuties epoch with
+                | ValueSome duties when duties.Data |> Array.exists (fun d -> d.Slot > now && activeKey d.PubKey) ->
+                    ValueSome duties
+                | _ -> ValueNone
+
+            let! v2 =
+                match ahead with
+                | ValueSome duties -> v2Duties epoch duties now ct
+                | ValueNone -> Task.FromResult ValueNone
+
+            match ahead, v2 with
+            | ValueNone, _
+            | _, ValueNone -> ()
+            | ValueSome v1, ValueSome duties ->
                 let todo =
-                    duties.Data
+                    v1.Data
                     |> Array.filter (fun d ->
                         d.Slot > now
                         && activeKey d.PubKey
-                        && lock gate (fun () -> not (preferencesSent.Contains(struct (d.Slot, duties.DependentRoot)))))
+                        // A slot the two answers give to different validators (a reorg between
+                        // them) waits for the scheduler's next fetch.
+                        && duties.Data
+                           |> Array.exists (fun x -> x.Slot = d.Slot && x.ValidatorIndex = d.ValidatorIndex)
+                        && lock gate (fun () ->
+                            let key = struct (d.Slot, duties.DependentRoot)
+
+                            not (preferencesSent.Contains key)
+                            && match preferencesRefused.TryGetValue key with
+                               | true, struct (tries, next) -> tries < preferenceTries && now >= next
+                               | _ -> true))
 
                 let prefs =
                     todo
@@ -455,13 +589,23 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                 None)
 
                     if signed.Length > 0 then
-                        match!
-                            nodes.Broadcast(
-                                (fun b -> b.SubmitProposerPreferences(signed, ct)),
-                                NodeRole.BlockPublish,
-                                BroadcastTopic.Preparations
-                            )
-                        with
+                        // Each node's answer: a failed broadcast returns one node's error only.
+                        let answers = ConcurrentQueue<Result<unit, ApiError>>()
+
+                        let submit (b: BeaconClient) =
+                            task {
+                                let! r = b.SubmitProposerPreferences(signed, ct)
+                                answers.Enqueue r
+                                return r
+                            }
+
+                        let refusal (r: Result<unit, ApiError>) =
+                            match r with
+                            | Error(ApiError.Http(400, _))
+                            | Error(ApiError.Rejected _) -> true
+                            | _ -> false
+
+                        match! nodes.Broadcast(submit, NodeRole.BlockPublish, BroadcastTopic.Preparations) with
                         | Ok() ->
                             lock gate (fun () ->
                                 for s in signed do
@@ -471,10 +615,126 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                             let slots = signed |> Array.map (fun s -> s.Message.ProposalSlot) |> List.ofArray
                             note (PreferencesSent slots)
                             log.Info $"""proposer preferences for slots {String.Join(", ", slots)}"""
+                        | Error e when not answers.IsEmpty && answers |> Seq.forall refusal ->
+                            // Every node's check failed. A node that timed out or failed in
+                            // another way may still take the message, so that is no refusal
+                            // and the next slot sends again. With failures per item, a node
+                            // accepted the other items.
+                            let refusedAt (i: int) =
+                                answers
+                                |> Seq.forall (fun r ->
+                                    match r with
+                                    | Error(ApiError.Rejected failures) ->
+                                        failures |> List.exists (fun f -> f.Index = i)
+                                    | _ -> true)
+
+                            let refused, accepted =
+                                signed |> Array.indexed |> Array.partition (fun (i, _) -> refusedAt i)
+
+                            let key (s: SignedProposerPreferences) =
+                                struct (s.Message.ProposalSlot, s.Message.DependentRoot)
+                            // The tries are spread over the slots left: a quarter of an epoch
+                            // apart, or a third of the slots to the proposal when that is less.
+                            let pause (s: SignedProposerPreferences) =
+                                min
+                                    (max 1UL (spec.SlotsPerEpoch / 4UL))
+                                    (max 1UL ((s.Message.ProposalSlot - now) / 3UL))
+
+                            let tries =
+                                lock gate (fun () ->
+                                    for _, s in accepted do
+                                        preferencesSent.Add(key s) |> ignore
+
+                                    [
+                                        for _, s in refused do
+                                            let n =
+                                                match preferencesRefused.TryGetValue(key s) with
+                                                | true, struct (n, _) -> n + 1
+                                                | _ -> 1
+
+                                            preferencesRefused[key s] <- struct (n, now + pause s)
+                                            n
+                                    ])
+
+                            if accepted.Length > 0 then
+                                note (PreferencesSent [ for _, s in accepted -> s.Message.ProposalSlot ])
+
+                            let slots = refused |> Array.map (fun (_, s) -> string s.Message.ProposalSlot)
+
+                            let next =
+                                if tries |> List.forall (fun n -> n >= preferenceTries) then
+                                    "not sent again unless the dependent root changes"
+                                else
+                                    $"sent at most {preferenceTries} times per slot and dependent root"
+
+                            log.Warn
+                                $"""proposer preferences for slots {String.Join(", ", slots)} refused: {e.Describe}; {next}"""
                         | Error e -> log.Warn $"submitting proposer preferences: {e.Describe}"
         }
 
     // ---- Proposals ----
+
+    /// How long before the slot ends an envelope publish stops waiting for the node's answer,
+    /// so the node can still be asked whether it holds the envelope: a sixth of the slot.
+    let envelopeCheckWindow = TimeSpan.FromTicks(clock.SlotDuration.Ticks / 6L)
+
+    /// Whether one of `sentTo` holds the envelope of block `root`, asked at once: true with the
+    /// first node that says so, without a wait for the others. The asks end with the slot, and
+    /// no earlier than `least` from now. A node that fails to answer counts as not holding it.
+    let anyHolds
+        (sentTo: BeaconClient list)
+        (root: Root)
+        (slotEnd: DateTimeOffset)
+        (least: TimeSpan)
+        (ct: CancellationToken)
+        =
+        task {
+            use timer = new CancellationTokenSource(max least (slotEnd - clock.Now), clock.Time)
+            use cts = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token)
+
+            let ask (b: BeaconClient) : Task<bool> =
+                task {
+                    try
+                        match! b.HasExecutionPayloadEnvelope(root, cts.Token) with
+                        | Ok held -> return held
+                        | Error e ->
+                            log.Debug $"envelope of block {root.Hex}: {e.Describe}"
+                            return false
+                    with :? OperationCanceledException ->
+                        return false
+                }
+
+            let pending = List<Task<bool>>(sentTo |> List.map ask)
+            let mutable held = false
+
+            while not held && pending.Count > 0 do
+                let! answered = Task.WhenAny pending
+                pending.Remove answered |> ignore
+                held <- answered.Result
+
+            // The asks still open have nothing left to tell.
+            cts.Cancel()
+            return held
+        }
+
+    /// Whether a node holds an envelope whose publish timed out. The nodes it went to are asked
+    /// at once and then again each quarter of the check window while the slot lasts.
+    let envelopeHeld (sentTo: BeaconClient list) (root: Root) (slotEnd: DateTimeOffset) (ct: CancellationToken) =
+        task {
+            let pause = TimeSpan.FromTicks(envelopeCheckWindow.Ticks / 4L)
+            let mutable held = false
+            let mutable asking = true
+
+            while asking do
+                let! answer = anyHolds sentTo root slotEnd pause ct
+                held <- answer
+                ct.ThrowIfCancellationRequested()
+                let next = clock.Now + pause
+
+                if held || next >= slotEnd then asking <- false else do! clock.WaitUntil(next, ct)
+
+            return held
+        }
 
     let header (block: Ssz.SszValue) : BeaconBlockHeader =
         let b = Gloas.f block
@@ -541,7 +801,8 @@ type GloasDuties(core: CoreServices, settings: Settings) =
             let slot = d.Slot
             let epoch = spec.EpochOf slot
 
-            let fail (why: string) =
+            let fail (reason: string) (why: string) =
+                Metrics.missed "block" reason 1
                 note (ProposalFailed(slot, why))
                 log.Error $"slot {slot}: proposal by {d.PubKey.Short} failed: {why}"
                 false
@@ -625,7 +886,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                     }
 
                 match chosen with
-                | Error why -> return fail why
+                | Error why -> return fail Metrics.Reason.BeaconNode why
                 | Ok(p, node, bid) ->
                     let h = header p.Block
                     let selfBuilt = bid.BuilderIndex = Gloas.selfBuild
@@ -667,7 +928,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                             | ValueNone -> b.PublishBlock("gloas", signedBlock, ct)
 
                         match! nodes.Broadcast(publish, NodeRole.BlockPublish, BroadcastTopic.Blocks) with
-                        | Error e -> return fail $"publish: {e.Describe}"
+                        | Error e -> return fail Metrics.Reason.Submit $"publish: {e.Describe}"
                         | Ok() ->
                             let root = Codec.hashBeaconBlockHeader h
                             note (BlockProposed(slot, root, selfBuilt))
@@ -690,7 +951,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                     }
 
                                 match envelope with
-                                | Error why -> return fail why
+                                | Error why -> return fail Metrics.Reason.BeaconNode why
                                 | Ok env ->
                                     let e = Gloas.f env
                                     let payload = Gloas.f e[0]
@@ -701,16 +962,19 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         || Root.Of(Codec.asBytes e[4]) <> h.ParentRoot
                                         || Codec.asU payload[18] <> slot
                                     then
-                                        return fail "the envelope does not belong to the block"
+                                        return
+                                            fail Metrics.Reason.BeaconNode "the envelope does not belong to the block"
                                     // The payload must be the one the bid committed to, so it
                                     // pays the fee recipient the bid check accepted.
                                     elif not (Gloas.same (Codec.asBytes payload[1]) bid.FeeRecipient) then
                                         return
                                             fail
+                                                Metrics.Reason.BeaconNode
                                                 $"the envelope pays {Hex.encodeArray (Codec.asBytes payload[1])}, the bid {Hex.encodeArray bid.FeeRecipient}"
                                     elif not (Gloas.same (Codec.asBytes payload[12]) bid.BlockHash) then
                                         return
                                             fail
+                                                Metrics.Reason.BeaconNode
                                                 $"the envelope's block hash {Hex.encodeArray (Codec.asBytes payload[12])} is not the bid's"
                                     elif
                                         Codec.asU payload[7] <> bid.GasLimit
@@ -718,7 +982,9 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         || not (Gloas.same (Codec.asBytes payload[5]) bid.PrevRandao)
                                     then
                                         return
-                                            fail "the envelope's gas limit, parent hash or prev_randao is not the bid's"
+                                            fail
+                                                Metrics.Reason.BeaconNode
+                                                "the envelope's gas limit, parent hash or prev_randao is not the bid's"
                                     else
                                         let msg =
                                             {
@@ -751,6 +1017,30 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         | Signed es ->
                                             let signedEnv = Ssz.Fields [| env; Ssz.Bytes es.Bytes |]
 
+                                            // A node answers once it has broadcast and imported
+                                            // the envelope, so the wait runs until shortly
+                                            // before the slot ends, and a send that got no
+                                            // answer is not a failure yet.
+                                            let until = deadline - envelopeCheckWindow
+                                            let timedOut = ref false
+
+                                            let send (b: BeaconClient) (envelope: Publication) (blobs: bool) =
+                                                task {
+                                                    let! r =
+                                                        b.PublishExecutionPayloadEnvelope(
+                                                            envelope,
+                                                            blobs,
+                                                            ct,
+                                                            until,
+                                                            clock.Time
+                                                        )
+
+                                                    if r = Error ApiError.Timeout then
+                                                        timedOut.Value <- true
+
+                                                    return r
+                                                }
+
                                             let! published =
                                                 match early with
                                                 | ValueSome(struct (_, _, encoding)) ->
@@ -761,36 +1051,54 @@ type GloasDuties(core: CoreServices, settings: Settings) =
 
                                                         return!
                                                             nodes.Broadcast(
-                                                                (fun b ->
-                                                                    b.PublishExecutionPayloadEnvelope(
-                                                                        contents,
-                                                                        true,
-                                                                        ct
-                                                                    )),
+                                                                (fun b -> send b contents true),
                                                                 NodeRole.BlockPublish,
                                                                 BroadcastTopic.Blocks
                                                             )
                                                     }
                                                 | ValueNone ->
                                                     // Stateful: only the node that built it holds the blobs.
-                                                    node.PublishExecutionPayloadEnvelope(
-                                                        Publication.Of(
+                                                    send
+                                                        node
+                                                        (Publication.Of(
                                                             Schemas.Gloas.signedExecutionPayloadEnvelope preset,
                                                             signedEnv
-                                                        ),
-                                                        false,
-                                                        ct
-                                                    )
+                                                        ))
+                                                        false
 
                                             match published with
                                             | Ok() ->
                                                 note (EnvelopePublished(slot, root))
                                                 log.Info $"slot {slot}: payload envelope published"
                                                 return true
-                                            | Error err -> return fail $"publish envelope: {err.Describe}"
-                                        | other -> return fail $"envelope signature: {other.Describe}"
-                    | other -> return fail $"block signature: {other.Describe}"
-            | other -> return fail $"RANDAO reveal: {other.Describe}"
+                                            | Error err when timedOut.Value ->
+                                                let sentTo =
+                                                    match early with
+                                                    | ValueSome _ ->
+                                                        nodes.NodesWith NodeRole.BlockPublish
+                                                        |> List.filter (fun b -> nodes.InUse b)
+                                                    | ValueNone -> [ node ]
+
+                                                match! envelopeHeld sentTo root deadline ct with
+                                                | true ->
+                                                    note (EnvelopePublished(slot, root))
+
+                                                    log.Warn
+                                                        $"slot {slot}: publish envelope: {err.Describe}, but the node holds the envelope; it counts as published"
+
+                                                    return true
+                                                | false ->
+                                                    return
+                                                        fail
+                                                            Metrics.Reason.Submit
+                                                            $"publish envelope: {err.Describe}; a send timed out, and no node holds the envelope"
+                                            | Error err ->
+                                                return fail Metrics.Reason.Submit $"publish envelope: {err.Describe}"
+                                        | other ->
+                                            return
+                                                fail (Metrics.missReason other) $"envelope signature: {other.Describe}"
+                    | other -> return fail (Metrics.missReason other) $"block signature: {other.Describe}"
+            | other -> return fail (Metrics.missReason other) $"RANDAO reveal: {other.Describe}"
         }
 
     member _.Events = events
@@ -869,7 +1177,15 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         available.Remove s |> ignore
 
                                 preferencesSent.RemoveWhere(fun struct (s, _) -> spec.EpochOf s + 2UL < epoch)
-                                |> ignore)
+                                |> ignore
+
+                                for struct (s, _) as key in List.ofSeq preferencesRefused.Keys do
+                                    if spec.EpochOf s + 2UL < epoch then
+                                        preferencesRefused.Remove key |> ignore
+
+                                for old in List.ofSeq preferenceDuties.Keys do
+                                    if old + 2UL < epoch then
+                                        preferenceDuties.Remove old |> ignore)
                         })
                     :> Task
             RunSlot =

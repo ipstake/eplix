@@ -827,7 +827,9 @@ type BeaconNodes
     /// Publishes to the nodes with `role` (default: every node). With `topic` in the `broadcast`
     /// setting: to all of them at once, returning with the first node that accepts; the other
     /// sends run on (their results still score the node and reach the debug log), each bounded by
-    /// the request timeout and the caller's token. A node with MaxBackground sends still running
+    /// the caller's token and the time limit of the call `f` makes: the request timeout, or the
+    /// call's own longer limit (a blinded block, a Gloas envelope until shortly before the slot
+    /// ends). A node with MaxBackground sends still running
     /// is skipped. When every send fails, the first node's error (config order). With `topic` out
     /// of the setting: the best node, then the next on failure, one at a time (as Call). Every
     /// send counts in eplix_beacon_node_submissions when it ends, background sends included.

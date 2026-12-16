@@ -360,6 +360,9 @@ module Decoders =
     /// The slot and block root of an execution_payload_available event.
     let payloadAvailable (e: JsonElement) : struct (Slot * Root) = struct (u64Field e "slot", rootField e "block_root")
 
+    /// beacon_block_root of a SignedExecutionPayloadEnvelope answer.
+    let envelopeBlockRoot (e: JsonElement) : Root = rootField (prop (data e) "message") "beacon_block_root"
+
     /// The `head` event, or the data part of a `head_v2` event.
     let headEvent (eventName: string) (e: JsonElement) : HeadEvent =
         match eventName with
@@ -1132,6 +1135,13 @@ type BeaconClient
     member _.ProposerDuties(epoch: Epoch, ct) =
         get $"/eth/v1/validator/duties/proposer/{epoch}" Decoders.proposerDuties ct
 
+    /// GET /eth/v2/validator/duties/proposer/{epoch}: the duties of v1 under another dependent
+    /// root, the block before the previous epoch starts (compute_shuffling_dependent_slot),
+    /// which the proposer lookahead depends on and Gloas ProposerPreferences must carry. The v1
+    /// root is the block before the epoch itself starts.
+    member _.ProposerDutiesV2(epoch: Epoch, ct) =
+        get $"/eth/v2/validator/duties/proposer/{epoch}" Decoders.proposerDuties ct
+
     member _.AttestationData(slot: Slot, committeeIndex: CommitteeIndex, ct) =
         get
             $"/eth/v1/validator/attestation_data?slot={slot}&committee_index={committeeIndex}"
@@ -1455,11 +1465,31 @@ type BeaconClient
 
     /// POST /eth/v1/beacon/execution_payload_envelopes: SignedExecutionPayloadEnvelopeContents
     /// when the blobs go with it (Eth-Blob-Data-Included: true), else the signed envelope alone.
-    /// SSZ first, JSON when the node refuses SSZ (415).
+    /// SSZ first, JSON when the node refuses SSZ (415). A node answers 200 only after it has
+    /// broadcast the envelope with its data columns and imported the payload, which can take
+    /// longer than the request timeout. With `until`, the whole call waits until that time on
+    /// `time` (the clock the caller's slot deadline comes from; default: the system clock), and
+    /// at least the request timeout. It is a point in time, so a send to a second node after a
+    /// first one timed out has what is left, not a new full wait. Timeout does not say the node
+    /// dropped the envelope: HasExecutionPayloadEnvelope tells.
     member _.PublishExecutionPayloadEnvelope
-        (signed: Publication, blobsIncluded: bool, ct)
+        (signed: Publication, blobsIncluded: bool, ct: CancellationToken, ?until: DateTimeOffset, ?time: TimeProvider)
         : Task<Result<unit, ApiError>> =
         task {
+            let time = defaultArg time TimeProvider.System
+
+            let wait =
+                match until with
+                | Some t -> max requestTimeout (t - time.GetUtcNow())
+                | None -> requestTimeout
+
+            use timer = new CancellationTokenSource(wait, time)
+
+            use cts = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token)
+            // The timer bounds both tries, so the sends themselves have no limit of their own.
+            let post contentType path body headers =
+                postWithin Timeout.InfiniteTimeSpan contentType path body headers ValueNone cts.Token
+
             let headers =
                 [
                     "Eth-Consensus-Version", "gloas"
@@ -1468,12 +1498,26 @@ type BeaconClient
 
             let path = "/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=gossip"
 
-            match! postAs "application/octet-stream" path signed.Ssz headers ValueNone ct with
-            | Ok _ -> return Ok()
-            | Error(Http(415, _)) ->
-                match! post path (SszJson.toBytes signed.Schema signed.Value) headers ValueNone ct with
+            try
+                match! post "application/octet-stream" path signed.Ssz headers with
                 | Ok _ -> return Ok()
+                | Error(Http(415, _)) ->
+                    match! post "application/json" path (SszJson.toBytes signed.Schema signed.Value) headers with
+                    | Ok _ -> return Ok()
+                    | Error e -> return Error e
                 | Error e -> return Error e
+            with :? OperationCanceledException when not ct.IsCancellationRequested ->
+                return Error Timeout
+        }
+
+    /// GET /eth/v1/beacon/execution_payload_envelopes/{block_id} with a block root: whether the
+    /// node holds the signed envelope of that block. A 404 is Ok false.
+    member _.HasExecutionPayloadEnvelope(blockRoot: Root, ct) : Task<Result<bool, ApiError>> =
+        task {
+            match! get $"/eth/v1/beacon/execution_payload_envelopes/{blockRoot.Hex}" Decoders.envelopeBlockRoot ct with
+            | Ok root when root = blockRoot -> return Ok true
+            | Ok root -> return Error(Invalid $"the node answered with the envelope of block {root.Hex}")
+            | Error(Http(404, _)) -> return Ok false
             | Error e -> return Error e
         }
 
