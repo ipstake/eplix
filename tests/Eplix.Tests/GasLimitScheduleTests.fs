@@ -182,6 +182,44 @@ let private chainConfigTests =
                 let c = configOf [ "chain.yaml", chainYaml early ] (fileJson "")
                 Expect.stringContains (errorOf (KeyDefaults.ofConfig c)) "GAS_LIMIT_SCHEDULE" "names the key"
             }
+            test "the key is read as the flat parser reads keys, or the file is refused" {
+                let entry = "\n  - EPOCH: 2\n    GAS_LIMIT: 70000000\n"
+                // A space before the colon: the flat parser trims the key, and so does this one.
+                let spaced = "GAS_LIMIT_SCHEDULE :" + entry
+                Expect.equal (entriesOf (okOf (GasLimitSchedule.parseYaml spaced))) [ 2UL, 70_000_000UL ] "trimmed"
+
+                Expect.equal
+                    ((ChainSpec.parseConfigYaml (chainYaml spaced)).TryFind GasLimitSchedule.Key)
+                    (Some "2:70000000")
+                    "in the pinned values too"
+                // A quoted or indented key is no top-level key for the flat parser: refused, not skipped.
+                for text in
+                    [
+                        "\"GAS_LIMIT_SCHEDULE\":" + entry
+                        "'GAS_LIMIT_SCHEDULE': []\n"
+                        "  GAS_LIMIT_SCHEDULE:" + entry
+                        "\tGAS_LIMIT_SCHEDULE : []\n"
+                    ] do
+                    Expect.stringContains (errorOf (GasLimitSchedule.parseYaml text)) "top-level" text
+                    Expect.stringContains (errorOf (fileSchedule (chainYaml text))) "GAS_LIMIT_SCHEDULE" text
+                    let c = configOf [ "chain.yaml", chainYaml text ] (fileJson "")
+                    Expect.stringContains (errorOf (KeyDefaults.ofConfig c)) "top-level" "the start fails"
+            }
+            test "each entry must hold exactly EPOCH and GAS_LIMIT" {
+                for text in
+                    [
+                        "GAS_LIMIT_SCHEDULE: [{EPOCH: 1}, {GAS_LIMIT: 2}]\n"
+                        "GAS_LIMIT_SCHEDULE:\n  - EPOCH: 1\n  - GAS_LIMIT: 2\n"
+                        "GAS_LIMIT_SCHEDULE: [{EPOCH: 1, GAS_LIMIT: 2, EPOCH: 3}]\n"
+                        "GAS_LIMIT_SCHEDULE:\n  - EPOCH: 1\n    GAS_LIMIT: 2\n    GAS_LIMIT: 3\n"
+                        "GAS_LIMIT_SCHEDULE:\n  - EPOCH: 1\n    GAS_LIMIT: 2\n    EPOCH: 3\n    GAS_LIMIT: 4\n"
+                        "GAS_LIMIT_SCHEDULE:\n  EPOCH: 1\n  GAS_LIMIT: 2\n"
+                    ] do
+                    Expect.stringContains
+                        (errorOf (GasLimitSchedule.parseYaml text))
+                        "each with EPOCH and GAS_LIMIT"
+                        text
+            }
             test "hoodi and sepolia carry their published entry, mainnet none" {
                 let of' name = entriesOf (okOf (ChainSource.Network name).GasLimitSchedule)
                 Expect.equal (of' "hoodi") [ 143_616UL, 200_000_000UL ] "eth-clients/hoodi 615af5e5"
@@ -330,20 +368,31 @@ let private teeTests =
                         Detail = ""
                     }
 
-                for duty in
-                    [
-                        Duty.ValidatorRegistration registration
-                        Duty.ProposerPreferences preferences
-                    ] do
-                    match Mapping.toOutcome "r1" duty refusal with
-                    | Refused(PolicyDenied why) ->
-                        Expect.stringContains why "r1: SC_ERR_POLICY_GAS_LIMIT" "the runner and the code"
-                        Expect.stringContains why "200000000" "the gas limit asked for"
-                        Expect.stringContains why "builder_gas_limit_min" "the lower bound's name"
-                        Expect.stringContains why "builder_gas_limit_max" "the upper bound's name"
-                        Expect.stringContains why "set gas_limit" "what the operator can set"
-                        Expect.equal (Threshold.cleanReason why) why "fits a group member's log line uncut"
-                    | o -> failtestf "%s" o.Describe
+                // The worst case must fit a group member's log line (Threshold.MaxReason): a
+                // runner name of 32 characters and a gas limit of 20 digits.
+                let longName = String('r', 32)
+                let big = UInt64.MaxValue
+
+                for runner, gas in [ "r1", 200_000_000UL; "hoodi-gcp-1", 200_000_000UL; longName, big ] do
+                    for duty in
+                        [
+                            Duty.ValidatorRegistration { registration with GasLimit = gas }
+                            Duty.ProposerPreferences
+                                { preferences with
+                                    TargetGasLimit = gas
+                                }
+                        ] do
+                        match Mapping.toOutcome runner duty refusal with
+                        | Refused(PolicyDenied why) ->
+                            Expect.stringContains why $"{runner}: SC_ERR_POLICY_GAS_LIMIT" "the runner and the code"
+                            Expect.stringContains why (string gas) "the gas limit asked for"
+                            Expect.stringContains why "builder_gas_limit_min" "the lower bound's name"
+                            Expect.stringContains why "builder_gas_limit_max" "the upper bound's name"
+                            Expect.stringContains why "set gas_limit" "what the operator can set"
+                            Expect.stringContains why "locked setup" "the other way out"
+                            Expect.isLessThanOrEqual why.Length Threshold.MaxReason $"{why.Length} characters"
+                            Expect.equal (Threshold.cleanReason why) why "a group member's log line is not cut"
+                        | o -> failtestf "%s" o.Describe
             }
         ]
 
