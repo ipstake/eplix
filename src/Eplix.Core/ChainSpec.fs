@@ -149,18 +149,37 @@ module GasLimitSchedule =
                 | ValueNone -> Error $"{Key}: {name} '{value}' is not a number"
             | _ -> unreadable ()
 
-        let rec entries acc pairs =
-            match pairs with
-            | [] -> ofEntries (List.rev acc)
-            | ("EPOCH", e) :: ("GAS_LIMIT", g) :: rest
-            | ("GAS_LIMIT", g) :: ("EPOCH", e) :: rest -> entries ((e, g) :: acc) rest
-            | _ -> unreadable ()
+        /// One entry: exactly EPOCH and GAS_LIMIT, in either order.
+        let entry (tokens: string list) =
+            match fields [] tokens with
+            | Ok [ "EPOCH", e; "GAS_LIMIT", g ]
+            | Ok [ "GAS_LIMIT", g; "EPOCH", e ] -> Ok(e, g)
+            | Ok _ -> unreadable ()
+            | Error e -> Error e
 
-        match
-            lines
-            |> Array.indexed
-            |> Array.filter (fun (_, l) -> l.StartsWith(Key + ":", StringComparison.Ordinal))
-        with
+        /// The token lists of the entries: a "-" starts one (a "{" counts as one too).
+        let rec split (acc: string list list) (current: string list) (tokens: string list) =
+            match tokens with
+            | [] -> List.rev (List.rev current :: acc)
+            | "-" :: rest -> split (List.rev current :: acc) [] rest
+            | t :: rest -> split acc (t :: current) rest
+
+        /// The key of a line as the flat parser reads it: the text before the first colon,
+        /// trimmed, on a line that starts neither with white space nor with "-".
+        let keyOf (l: string) =
+            match l.IndexOf ':' with
+            | i when i > 0 && not (Char.IsWhiteSpace l[0]) && l[0] <> '-' -> l.Substring(0, i).Trim()
+            | _ -> ""
+
+        /// A line that names the key in a way the flat parser does not read as a top-level key:
+        /// indented or in quotes.
+        let misplaced (l: string) =
+            match l.IndexOf ':' with
+            | i when i > 0 -> keyOf l <> Key && l.Substring(0, i).Trim().Trim('"', '\'') = Key
+            | _ -> false
+
+        match lines |> Array.indexed |> Array.filter (fun (_, l) -> keyOf l = Key) with
+        | _ when Array.exists misplaced lines -> Error $"{Key} must be a top-level key without quotes or indentation"
         | [||] -> Ok ValueNone
         | [| i, first |] ->
             // The value: the rest of the key's line and the lines under it, up to the next
@@ -169,16 +188,26 @@ module GasLimitSchedule =
                 lines[i + 1 ..]
                 |> Array.takeWhile (fun l -> l.Trim().Length = 0 || Char.IsWhiteSpace l[0] || l[0] = '-')
 
-            let body = String.Join(" ", Array.append [| first.Substring(Key.Length + 1) |] under)
+            let body = String.Join(" ", Array.append [| first.Substring(first.IndexOf ':' + 1) |] under)
 
             let tokens =
-                body.Replace(":", " : ")
-                |> String.map (fun c -> if "[]{},\t".Contains c then ' ' else c)
+                body.Replace(":", " : ").Replace("{", " - ")
+                |> String.map (fun c -> if "[]},\t".Contains c then ' ' else c)
                 |> fun t -> t.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                |> Array.filter (fun t -> t <> "-")
                 |> List.ofArray
 
-            fields [] tokens |> Result.bind (entries []) |> Result.map ValueSome
+            match split [] [] tokens with
+            // Anything before the first entry is no list.
+            | before :: _ when not before.IsEmpty -> unreadable ()
+            | groups ->
+                (Ok [], groups |> List.filter (fun g -> not g.IsEmpty))
+                ||> List.fold (fun acc g ->
+                    match acc, entry g with
+                    | Ok es, Ok e -> Ok(e :: es)
+                    | Error e, _
+                    | _, Error e -> Error e)
+                |> Result.bind (List.rev >> ofEntries)
+                |> Result.map ValueSome
         | _ -> Error $"{Key} is listed twice"
 
     /// Reads GAS_LIMIT_SCHEDULE from the text of a config.yaml. No key or an empty list gives

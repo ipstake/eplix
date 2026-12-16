@@ -123,9 +123,10 @@ module Mapping =
         let why =
             match gasLimitOf duty with
             // The VC cannot read the signer's bounds: HEALTH and the setup state carry only
-            // hashes of the locked config. So the refusal names the bounds and both ways out.
+            // hashes of the locked config. So the refusal names the bounds and both ways out,
+            // short enough for Threshold.MaxReason with a runner name of 32 characters.
             | ValueSome g when r.Code = Wire.Status.PolicyGasLimit ->
-                $"{runner}: {s}: gas limit {g} is outside the signer's locked builder_gas_limit_min to builder_gas_limit_max; set gas_limit inside that range, or change it with a locked setup update"
+                $"{runner}: {s}: gas limit {g} not in locked builder_gas_limit_min..builder_gas_limit_max; set gas_limit in range or update the locked setup"
             | _ -> if r.Detail = "" then $"{runner}: {s}" else $"{runner}: {s}: {r.Detail}"
 
         byCode haPeer duty why r
