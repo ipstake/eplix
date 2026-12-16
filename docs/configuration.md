@@ -73,6 +73,26 @@ Doppelganger protection holds every key at every start until no beacon node has 
 
 For each field of a key, the first value set wins: the file's entry for the key, then the value set through the keymanager API, then the file's `default_config`, then the config's `fee_recipient`, `gas_limit` and `graffiti`. The keymanager API answers 403 to a write for a key the file lists; edit the file instead, and 404 to a read or write for a key the VC does not hold. The API's values live in `<data_dir>/key-settings.json`; at start each must pass the API's own rules, and a file that does not parse or holds a bad value stops the start with the key named. A task of its own checks the file's size and write time 500 ms before each epoch boundary (`proposer_config_lead_ms`, 1 to 600000) and reads and parses the file only when they changed, so a change is in place when the next epoch starts and duties never wait for the file. A check that ends after the boundary applies when it ends; until then duties use the content in place. An invalid file stops the start; at a check it keeps the last good one and logs an error each epoch. Metrics: `eplix_proposer_config_errors_total` (failed reads and parses), `eplix_proposer_config_late_total` (checks that ended after their boundary) and the histogram `eplix_proposer_config_check_duration_seconds`. Unknown fields fail, and so does a Teku `builder` block: the file takes no builder settings. `eplix check` validates the file and prints the number of keys and the defaults.
 
+## Gas limit
+
+The gas limit of a key is the target it signs in its proposer preferences (from Gloas on) and in its validator registrations (`builder_legacy`, before Gloas), and the value the keymanager API's GET `gas_limit` reports. The first of these that is set wins: the proposer config file's entry for the key, the keymanager API's value for the key, the file's `default_config`, the config's `gas_limit`. A value set at any of these levels holds at every epoch.
+
+Without one, the default comes from the chain's `GAS_LIMIT_SCHEDULE` (EIP-8261), a list of `EPOCH` and `GAS_LIMIT` entries in the chain config. A duty uses the last entry at or before its own epoch, and 60000000 before the first entry. The epoch is the duty's, not the clock's: preferences signed in epoch 9 for a slot of epoch 10 use the entry of epoch 10. A registration uses the epoch it is sent in, since it serves the proposals until the next registration, an epoch later. The keymanager API reports the value of the current epoch.
+
+The built-in networks carry their published schedules: Hoodi 200000000 from epoch 143616, Sepolia 200000000 from epoch 353024. Mainnet publishes none, so its default stays 60000000 at every epoch. A `chain_config` file's schedule is read the same way:
+
+```yaml
+GAS_LIMIT_SCHEDULE:
+  - EPOCH: 143616
+    GAS_LIMIT: 200000000
+```
+
+As in Lighthouse, the schedule applies from the Gloas fork. An entry before `GLOAS_FORK_EPOCH`, two entries for one epoch or a gas limit of 0 stop the start, and `eplix check` reports them. On a chain with a schedule the start logs the default: `default gas limit: 60000000, from epoch 143616 200000000`.
+
+The schedule is not part of the start-up check against the beacon nodes: not every node serves it in `/eth/v1/config/spec`, and it only sets a default that `gas_limit` overrides. A node that does not report it passes. A node that reports another schedule passes with a warning at start, and the VC keeps the pinned one.
+
+tee-signer runners sign a gas limit only inside the `builder_gas_limit_min` to `builder_gas_limit_max` range of their locked setup, and the VC cannot read that range. When a gas limit is outside it, the runners refuse the proposer preferences or the registration with `SC_ERR_POLICY_GAS_LIMIT`, and the log line names the gas limit asked for. Set `gas_limit` inside the range, or change the range with a locked setup update. On a network with a schedule, compare the range with the scheduled value before the entry's epoch.
+
 ## Graffiti
 
 The graffiti of a proposal comes from the first of these that is set: the proposer config file's entry for the key, the keymanager API's graffiti for the key, the graffiti file (module, below), the proposer config file's `default_config`, the config's `graffiti`. The keymanager API's GET reports the per-key value or the defaults; it does not show the graffiti file's lines.
