@@ -124,6 +124,7 @@ let private startOn
             FeeRecipient = feeRecipient
             Graffiti = "eplix"
             GasLimit = 60_000_000UL
+            GasLimitSchedule = GasLimitSchedule.Empty
         }
 
     let refresh (ct: CancellationToken) : Task =

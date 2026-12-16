@@ -168,6 +168,8 @@ module Runner =
             Spec: ChainSpec
             Awaited: (string * Epoch) list
             Epoch: Epoch
+            /// What the start logs as a warning about this node; none of it leaves the node out.
+            Warnings: string list
         }
 
     /// What the chain itself pins: the built-in network's anchor, or GENESIS_TIME and
@@ -311,6 +313,7 @@ module Runner =
                             Spec = spec
                             Awaited = m.Awaited
                             Epoch = defaultValueArg epoch 0UL
+                            Warnings = GasLimitSchedule.differs pinned values |> ValueOption.toList
                         }
                 | diffs ->
                     Error $"""the genesis or slot timing of {what} differs from the pin: {String.Join("; ", diffs)}"""
@@ -393,6 +396,10 @@ module Runner =
                         r
                         |> Result.map (fun c ->
                             nodes.SetAwaitedForks(b, c.Awaited, c.Epoch)
+
+                            for w in c.Warnings do
+                                opts.Log.Warn $"beacon node {b.Name}: {w}"
+
                             c.Genesis, c.Spec)
                 }
 
@@ -564,10 +571,23 @@ module Runner =
                 | ValueSome w -> w.Load() |> Result.map ignore
                 | ValueNone -> Ok()
 
-            match loadProposerFile () |> Result.bind (fun () -> DataDir.Acquire(config.DataDir, log)) with
+            // A chain config whose GAS_LIMIT_SCHEDULE cannot be read fails the start too.
+            let loadDefaults () =
+                KeyDefaults.ofConfig config |> Result.mapError (fun e -> $"{config.Chain.Describe}: {e}")
+
+            match
+                loadProposerFile ()
+                |> Result.bind loadDefaults
+                |> Result.bind (fun d -> DataDir.Acquire(config.DataDir, log) |> Result.map (fun dir -> d, dir))
+            with
             | Error e -> return Error e
-            | Ok dataDir ->
+            | Ok(defaults, dataDir) ->
                 use _ = dataDir
+
+                if defaults.GasLimitSchedule.Entries.Length > 0 then
+                    log.Info
+                        $"default gas limit: {KeyDefaults.describeGasLimit defaults} ({config.Chain.Describe}, GAS_LIMIT_SCHEDULE); a key's own gas limit and the config's gas_limit win"
+
                 let pinned = config.Chain.Pinned
                 let slashedKeys = SlashedKeys(dataDir.Path)
                 let slashedLoad = slashedKeys.Load()
@@ -848,12 +868,6 @@ module Runner =
                                         stopping.Token
                                 )
 
-                            let defaults =
-                                {
-                                    FeeRecipient = config.FeeRecipient
-                                    Graffiti = config.Graffiti
-                                    GasLimit = config.GasLimit
-                                }
 
                             let graffiti =
                                 GraffitiService(

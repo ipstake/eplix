@@ -70,14 +70,24 @@ type ChainSource =
     /// A consensus config.yaml file, for devnets and other chains.
     | File of string
 
-    /// The pinned `KEY: value` pairs. Reads the file of a File source.
-    member c.Pinned: Map<string, string> =
+    /// The config.yaml text. Reads the file of a File source.
+    member private c.Text: string =
         match c with
         | Network name ->
             match Networks.configYaml name with
-            | ValueSome text -> ChainSpec.parseConfigYaml text
+            | ValueSome text -> text
             | ValueNone -> failwith $"no built-in network {name}"
-        | File path -> ChainSpec.parseConfigYaml (System.IO.File.ReadAllText path)
+        | File path -> System.IO.File.ReadAllText path
+
+    /// The pinned `KEY: value` pairs. Reads the file of a File source.
+    member c.Pinned: Map<string, string> = ChainSpec.parseConfigYaml c.Text
+
+    /// The chain's GAS_LIMIT_SCHEDULE, checked. Reads the file of a File source.
+    member c.GasLimitSchedule: Result<GasLimitSchedule, string> =
+        let text = c.Text
+
+        GasLimitSchedule.parseYaml text
+        |> Result.bind (GasLimitSchedule.checkFork (ChainSpec.parseConfigYaml text))
 
     /// For messages: "network hoodi" or "chain config <path>".
     member c.Describe =
@@ -125,8 +135,9 @@ type CoreConfig =
         GraffitiAppend: GraffitiAppend
         /// This VC's two-letter client code, required when GraffitiAppend is not Off.
         GraffitiVcCode: string voption
-        /// Default gas limit, reported by the keymanager API (the builder module uses it too).
-        GasLimit: uint64
+        /// The gas limit of every key without its own. ValueNone: the chain's GAS_LIMIT_SCHEDULE
+        /// for the duty's epoch, and Config.DefaultGasLimit where the schedule has no entry.
+        GasLimit: uint64 voption
         /// The operator's proposer config file (ProposerConfig.fs), read again each epoch. ValueNone: none.
         ProposerConfig: string voption
         /// How long before each epoch boundary the proposer config file is checked.
@@ -188,6 +199,10 @@ module Headers =
                 ]
 
 module Config =
+    /// The gas limit where neither the operator nor the chain's schedule gives one.
+    [<Literal>]
+    let DefaultGasLimit = 60_000_000UL
+
     /// The top-level keys of the config file.
     let coreFields =
         [
@@ -568,8 +583,8 @@ module Config =
                     "gas_limit"
                     (fun v ->
                         let g = u64 v
-                        if g = 0UL then fail "must be above 0" else g)
-                    60_000_000UL
+                        if g = 0UL then fail "must be above 0" else ValueSome g)
+                    ValueNone
 
             let proposerConfig = opt "proposer_config" (str >> path >> ValueSome) ValueNone
 

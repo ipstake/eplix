@@ -80,4 +80,5 @@ Code paths use `eplix` in lower case; projects are `Eplix.*` and the binary is `
 `network` picks a built-in chain config (`src/Eplix.Core/Networks.fs`). Before each release, and as soon as a fork is scheduled on a built-in network:
 
 - Refresh `tests/fixtures/networks/` from the sources `Networks.fs` names and run `dotnet test`. The preset tests fail while a built-in config lags its published one.
+- For a new `GAS_LIMIT_SCHEDULE` entry: the entry in `Networks.fs` for that network. The gas limit schedule tests fail while a built-in schedule differs from its pinned file.
 - For each fork: its `*_FORK_VERSION` and `*_FORK_EPOCH` in `Networks.fs` for every network that schedules it, the values in `NetworksTests.fs`, and a duties module for the fork linked in the build.

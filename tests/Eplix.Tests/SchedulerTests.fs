@@ -167,6 +167,7 @@ let startSchedulerWith
                             FeeRecipient = ValueNone
                             Graffiti = ""
                             GasLimit = 60_000_000UL
+                            GasLimitSchedule = GasLimitSchedule.Empty
                         }
                 }
             )

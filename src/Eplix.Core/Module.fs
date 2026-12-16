@@ -67,8 +67,41 @@ type KeyDefaults =
     {
         FeeRecipient: string voption
         Graffiti: string
+        /// The gas limit where the schedule has no entry: the config's gas_limit, else
+        /// Config.DefaultGasLimit.
         GasLimit: uint64
+        /// The chain's GAS_LIMIT_SCHEDULE. Empty when the config sets gas_limit, which wins.
+        GasLimitSchedule: GasLimitSchedule
     }
+
+    /// The default gas limit of a duty in `epoch`.
+    member d.GasLimitAt(epoch: Epoch) : uint64 = defaultValueArg (d.GasLimitSchedule.At epoch) d.GasLimit
+
+    /// The gas limit of a duty in `epoch` for a key: its own setting, else the default.
+    member d.GasLimitFor(own: uint64 voption, epoch: Epoch) : uint64 =
+        match own with
+        | ValueSome g -> g
+        | ValueNone -> d.GasLimitAt epoch
+
+module KeyDefaults =
+    /// The default gas limit for a log line: "60000000", or with a schedule
+    /// "60000000, from epoch 143616 200000000".
+    let describeGasLimit (d: KeyDefaults) : string =
+        let later = d.GasLimitSchedule.Entries |> Array.map (fun struct (e, g) -> $", from epoch {e} {g}")
+        string d.GasLimit + System.String.Concat later
+
+    /// The defaults of a config. An error is the chain config's GAS_LIMIT_SCHEDULE, which is
+    /// read and checked also when gas_limit is set.
+    let ofConfig (config: CoreConfig) : Result<KeyDefaults, string> =
+        config.Chain.GasLimitSchedule
+        |> Result.map (fun schedule ->
+            {
+                FeeRecipient = config.FeeRecipient
+                Graffiti = config.Graffiti
+                GasLimit = defaultValueArg config.GasLimit Config.DefaultGasLimit
+                // An explicit gas_limit wins over the schedule at every epoch.
+                GasLimitSchedule = (if config.GasLimit.IsSome then GasLimitSchedule.Empty else schedule)
+            })
 
 /// What the scheduler shares with a duty extension.
 type SchedulerView =

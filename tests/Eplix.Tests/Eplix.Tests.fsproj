@@ -76,6 +76,7 @@
     <Compile Include="ForkBoundaryTests.fs" />
     <Compile Include="DutyGapTests.fs" />
     <Compile Include="BuilderLegacyTests.fs" />
+    <Compile Include="GasLimitScheduleTests.fs" />
     <Compile Include="SwitchesTests.fs" />
     <Compile Include="ExitTests.fs" />
     <Compile Include="NodeRoleTests.fs" />

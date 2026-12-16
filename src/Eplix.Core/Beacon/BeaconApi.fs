@@ -228,7 +228,44 @@ module Decoders =
             GenesisForkVersion = version (prop d "genesis_fork_version")
         }
 
-    /// /eth/v1/config/spec: keeps string values; nested values such as BLOB_SCHEDULE are skipped.
+    /// GAS_LIMIT_SCHEDULE of /eth/v1/config/spec, an array of {EPOCH, GAS_LIMIT}, in
+    /// GasLimitSchedule.text's form. ValueNone when it cannot be read.
+    let private gasLimitSchedule (v: JsonElement) : string voption =
+        let number (e: JsonElement) (name: string) =
+            if e.ValueKind <> JsonValueKind.Object then
+                None
+            else
+                match e.TryGetProperty name with
+                | true, n when n.ValueKind = JsonValueKind.String || n.ValueKind = JsonValueKind.Number ->
+                    let t = if n.ValueKind = JsonValueKind.String then nonNull (n.GetString()) else n.GetRawText()
+
+                    match
+                        UInt64.TryParse(t, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture)
+                    with
+                    | true, x -> Some x
+                    | _ -> None
+                | _ -> None
+
+        if v.ValueKind <> JsonValueKind.Array then
+            ValueNone
+        else
+            let entries =
+                [
+                    for e in v.EnumerateArray() ->
+                        match number e "EPOCH", number e "GAS_LIMIT" with
+                        | Some epoch, Some gas -> Some(epoch, gas)
+                        | _ -> None
+                ]
+
+            if List.forall Option.isSome entries then
+                match GasLimitSchedule.ofEntries (List.choose id entries) with
+                | Ok s -> ValueSome(GasLimitSchedule.text s)
+                | Error _ -> ValueNone
+            else
+                ValueNone
+
+    /// /eth/v1/config/spec: keeps string values. Nested values such as BLOB_SCHEDULE are
+    /// skipped, except GAS_LIMIT_SCHEDULE, kept as one value when it can be read.
     let spec e : Map<string, string> =
         let d = data e
 
@@ -237,7 +274,11 @@ module Decoders =
 
         [
             for p in d.EnumerateObject() do
-                if p.Value.ValueKind = JsonValueKind.String then
+                if p.Name = GasLimitSchedule.Key then
+                    match gasLimitSchedule p.Value with
+                    | ValueSome t -> p.Name, t
+                    | ValueNone -> ()
+                elif p.Value.ValueKind = JsonValueKind.String then
                     p.Name, str p.Value
         ]
         |> Map.ofList

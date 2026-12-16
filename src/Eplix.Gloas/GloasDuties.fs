@@ -206,7 +206,10 @@ type GloasDuties(core: CoreServices, settings: Settings) =
         | ValueSome f -> ValueSome f
         | ValueNone -> core.Defaults.FeeRecipient
 
-    let gasLimitOf (key: PubKey) = defaultValueArg (registry.SettingsOf(key).GasLimit) core.Defaults.GasLimit
+    /// The key's own gas limit, else the default of the proposal slot's epoch: the chain's
+    /// GAS_LIMIT_SCHEDULE counts by the duty's epoch, not by the clock.
+    let gasLimitOf (key: PubKey) (slot: Slot) =
+        core.Defaults.GasLimitFor(registry.SettingsOf(key).GasLimit, spec.EpochOf slot)
 
     let addressBytes (hex: string) = Hex.tryDecodeFixed 20 hex
 
@@ -558,7 +561,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                     ProposalSlot = d.Slot
                                     ValidatorIndex = d.ValidatorIndex
                                     FeeRecipient = fee
-                                    TargetGasLimit = gasLimitOf d.PubKey
+                                    TargetGasLimit = gasLimitOf d.PubKey d.Slot
                                 }
                             )
                         | ValueNone ->

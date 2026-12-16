@@ -1,7 +1,9 @@
 /// Built-in chain configs for the public networks, picked with `network` (`--network`) in place
 /// of a `chain_config` file. Each is the identity part of the network's official config.yaml:
 /// name, preset, genesis, fork schedule, slot time and deposit contract. The start-up check
-/// compares them with every beacon node's spec, as it does a file. Sources, read
+/// compares them with every beacon node's spec, as it does a file. Hoodi and Sepolia also carry
+/// their GAS_LIMIT_SCHEDULE, the default gas limit from Gloas on, which is not part of that
+/// check; mainnet publishes none (`GAS_LIMIT_SCHEDULE: []`, read 2026-12-16). Sources, read
 /// 2026-10-27: mainnet from ethereum/consensus-specs configs/mainnet.yaml, Hoodi and Sepolia
 /// from eth-clients/hoodi and eth-clients/sepolia metadata/config.yaml. Hoodi read again
 /// 2026-11-30 at eth-clients/hoodi 615af5e5, which schedules Gloas at epoch 143616
@@ -61,6 +63,9 @@ SLOT_DURATION_MS: 12000
 DEPOSIT_CHAIN_ID: 560048
 DEPOSIT_NETWORK_ID: 560048
 DEPOSIT_CONTRACT_ADDRESS: 0x00000000219ab540356cBB839Cbe05303d7705Fa
+GAS_LIMIT_SCHEDULE:
+  - EPOCH: 143616
+    GAS_LIMIT: 200000000
 """
 
 let private sepolia =
@@ -88,6 +93,9 @@ SLOT_DURATION_MS: 12000
 DEPOSIT_CHAIN_ID: 11155111
 DEPOSIT_NETWORK_ID: 11155111
 DEPOSIT_CONTRACT_ADDRESS: 0x7f02C3E3c98b133055B8B348B2Ac625669Ed295D
+GAS_LIMIT_SCHEDULE:
+  - EPOCH: 353024
+    GAS_LIMIT: 200000000
 """
 
 /// The network names `network` accepts, with their config.yaml text.

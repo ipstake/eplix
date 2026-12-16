@@ -66,6 +66,7 @@ type TestCore(h: Harness, dataDir: string) =
                     FeeRecipient = ValueNone
                     Graffiti = ""
                     GasLimit = 60_000_000UL
+                    GasLimitSchedule = GasLimitSchedule.Empty
                 }
             Graffiti = GraffitiService.Plain(registry, "")
             Log = log
