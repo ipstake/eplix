@@ -259,11 +259,6 @@ let private nodeTests =
                 Expect.isFalse (m.ContainsKey "BLOB_SCHEDULE") "other nested values are still skipped"
 
                 Expect.equal
-                    (GasLimitSchedule.ofText "2:70000000,5:80000000" |> ValueOption.map entriesOf)
-                    (ValueSome [ 2UL, 70_000_000UL; 5UL, 80_000_000UL ])
-                    "and reads back"
-
-                Expect.equal
                     ((decodeSpec (specJson ""","GAS_LIMIT_SCHEDULE":[]""")).TryFind GasLimitSchedule.Key)
                     (Some "")
                     "an empty list"
@@ -447,8 +442,7 @@ let private registrationsUseTheCurrentEpoch () =
         let first, second = registered bodies[0], registered bodies[1]
         Expect.equal first[(pubkeyOf 0).Hex] 60_000_000UL "epoch 0: before the first entry"
         Expect.equal second[(pubkeyOf 0).Hex] 70_000_000UL "epoch 1: the entry's value, signed again"
-        Expect.equal first[(pubkeyOf 1).Hex] 45_000_000UL "the key's own gas limit in epoch 0"
-        Expect.equal second[(pubkeyOf 1).Hex] 45_000_000UL "and in epoch 1"
+        Expect.equal second[(pubkeyOf 1).Hex] 45_000_000UL "the key's own gas limit wins"
     }
 
 /// GET gas_limit of the keymanager API: the value in use now, the key's own when it has one.

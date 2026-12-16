@@ -1779,7 +1779,7 @@ type DutyScheduler
                         // 1/1024 of the parent's per block, and the parent is not known here, so a
                         // different value is reported, not refused (the relay checks it).
                         if p.Blinded then
-                            let target = defaultValueArg settings.GasLimit options.Defaults.GasLimit
+                            let target = options.Defaults.GasLimitFor(settings.GasLimit, spec.EpochOf slot)
                             let gasLimit = Codec.asU (Codec.fields (Codec.fields block[4]).[9]).[7]
 
                             if gasLimit <> target then

@@ -88,37 +88,132 @@ type GasLimitSchedule =
     static member Empty = { Entries = [||] }
 
     /// The gas limit of the last entry at or before `epoch`. ValueNone before the first entry.
-    member _.At(_epoch: Epoch) : uint64 voption = ValueNone
+    member this.At(epoch: Epoch) : uint64 voption =
+        let mutable found = ValueNone
+
+        for struct (e, g) in this.Entries do
+            if e <= epoch then
+                found <- ValueSome g
+
+        found
 
 module GasLimitSchedule =
     /// The key in config.yaml and in /eth/v1/config/spec.
     [<Literal>]
     let Key = "GAS_LIMIT_SCHEDULE"
 
-    /// A schedule from (epoch, gas limit) pairs in any order.
+    let private u64 (s: string) =
+        match UInt64.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture) with
+        | true, n -> ValueSome n
+        | _ -> ValueNone
+
+    /// A schedule from (epoch, gas limit) pairs in any order. Two entries for one epoch and a
+    /// gas limit of 0 are errors.
     let ofEntries (entries: (Epoch * uint64) list) : Result<GasLimitSchedule, string> =
-        Ok
-            {
-                Entries = entries |> List.map (fun (e, g) -> struct (e, g)) |> Array.ofList
-            }
+        let sorted = entries |> List.sortBy fst
+
+        let twice =
+            sorted |> List.pairwise |> List.tryPick (fun ((a, _), (b, _)) -> if a = b then Some a else None)
+
+        match twice, sorted |> List.tryFind (fun (_, g) -> g = 0UL) with
+        | Some e, _ -> Error $"{Key} has two entries for epoch {e}"
+        | None, Some(e, _) -> Error $"{Key}: the GAS_LIMIT of epoch {e} must be above 0"
+        | None, None ->
+            Ok
+                {
+                    Entries = sorted |> List.map (fun (e, g) -> struct (e, g)) |> Array.ofList
+                }
 
     /// The schedule as one value of the spec map: "epoch:gas,epoch:gas", empty for no entries.
-    let text (_s: GasLimitSchedule) : string = ""
+    let text (s: GasLimitSchedule) : string = String.Join(",", s.Entries |> Array.map (fun struct (e, g) -> $"{e}:{g}"))
 
-    /// Reads text's format.
-    let ofText (_t: string) : GasLimitSchedule voption = ValueNone
+    /// GAS_LIMIT_SCHEDULE of a config.yaml text: a block list, a flow list or `[]`, each entry
+    /// with EPOCH and GAS_LIMIT. ValueNone: the text has no such key.
+    let tryParseYaml (yaml: string) : Result<GasLimitSchedule voption, string> =
+        let clean (line: string) =
+            let line = line.TrimEnd('\r')
+
+            match line.IndexOf '#' with
+            | i when i >= 0 -> line.Substring(0, i)
+            | _ -> line
+
+        let lines = yaml.Split('\n') |> Array.map clean
+        let unreadable () = Error $"{Key}: expected a list of entries, each with EPOCH and GAS_LIMIT"
+
+        let rec fields acc tokens =
+            match tokens with
+            | [] -> Ok(List.rev acc)
+            | name :: ":" :: (value: string) :: rest when name = "EPOCH" || name = "GAS_LIMIT" ->
+                match u64 (value.Trim('"', '\'')) with
+                | ValueSome n -> fields ((name, n) :: acc) rest
+                | ValueNone -> Error $"{Key}: {name} '{value}' is not a number"
+            | _ -> unreadable ()
+
+        let rec entries acc pairs =
+            match pairs with
+            | [] -> ofEntries (List.rev acc)
+            | ("EPOCH", e) :: ("GAS_LIMIT", g) :: rest
+            | ("GAS_LIMIT", g) :: ("EPOCH", e) :: rest -> entries ((e, g) :: acc) rest
+            | _ -> unreadable ()
+
+        match
+            lines
+            |> Array.indexed
+            |> Array.filter (fun (_, l) -> l.StartsWith(Key + ":", StringComparison.Ordinal))
+        with
+        | [||] -> Ok ValueNone
+        | [| i, first |] ->
+            // The value: the rest of the key's line and the lines under it, up to the next
+            // top-level key.
+            let under =
+                lines[i + 1 ..]
+                |> Array.takeWhile (fun l -> l.Trim().Length = 0 || Char.IsWhiteSpace l[0] || l[0] = '-')
+
+            let body = String.Join(" ", Array.append [| first.Substring(Key.Length + 1) |] under)
+
+            let tokens =
+                body.Replace(":", " : ")
+                |> String.map (fun c -> if "[]{},\t".Contains c then ' ' else c)
+                |> fun t -> t.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                |> Array.filter (fun t -> t <> "-")
+                |> List.ofArray
+
+            fields [] tokens |> Result.bind (entries []) |> Result.map ValueSome
+        | _ -> Error $"{Key} is listed twice"
 
     /// Reads GAS_LIMIT_SCHEDULE from the text of a config.yaml. No key or an empty list gives
     /// the empty schedule.
-    let parseYaml (_yaml: string) : Result<GasLimitSchedule, string> = Ok GasLimitSchedule.Empty
+    let parseYaml (yaml: string) : Result<GasLimitSchedule, string> =
+        tryParseYaml yaml |> Result.map (fun s -> defaultValueArg s GasLimitSchedule.Empty)
 
-    /// The schedule applies from the Gloas fork: an entry before the pinned GLOAS_FORK_EPOCH is
-    /// an error.
-    let checkFork (_pinned: Map<string, string>) (s: GasLimitSchedule) : Result<GasLimitSchedule, string> = Ok s
+    /// The schedule applies from the Gloas fork, as in Lighthouse: an entry before the pinned
+    /// GLOAS_FORK_EPOCH is an error, and so is any entry when Gloas is not scheduled.
+    let checkFork (pinned: Map<string, string>) (s: GasLimitSchedule) : Result<GasLimitSchedule, string> =
+        let gloas =
+            match pinned.TryFind "GLOAS_FORK_EPOCH" with
+            | Some v -> defaultValueArg (u64 (v.Trim().Trim('"', '\''))) UInt64.MaxValue
+            | None -> UInt64.MaxValue
+
+        match s.Entries |> Array.tryFind (fun struct (e, _) -> e < gloas) with
+        | Some(struct (e, _)) when gloas = UInt64.MaxValue ->
+            Error $"{Key}: the entry of epoch {e} needs the Gloas fork, and the config schedules none"
+        | Some(struct (e, _)) ->
+            Error
+                $"{Key}: the entry of epoch {e} is before the Gloas fork at epoch {gloas}; the schedule applies from Gloas on"
+        | None -> Ok s
 
     /// A note when a node reports a schedule other than the pinned one. A node that reports
-    /// none gives no note.
-    let differs (_pinned: Map<string, string>) (_fromNode: Map<string, string>) : string voption = ValueNone
+    /// none gives no note. Both maps hold the schedule in text's form.
+    let differs (pinned: Map<string, string>) (fromNode: Map<string, string>) : string voption =
+        let show (t: string) = if t = "" then "no entry" else t
+
+        match fromNode.TryFind Key with
+        | Some node when node <> defaultArg (pinned.TryFind Key) "" ->
+            let own = defaultArg (pinned.TryFind Key) ""
+
+            ValueSome
+                $"{Key}: the pinned config has {show own}, the beacon node {show node} (epoch:gas limit). The pinned one is used; set gas_limit to use another value"
+        | _ -> ValueNone
 
 type ChainSpec =
     {
@@ -419,8 +514,8 @@ module ChainSpec =
 
         if errors.Count = 0 then Ok spec else Error(String.Join("; ", errors))
 
-    /// Reads the flat `KEY: value` lines of a consensus config.yaml. Nested entries
-    /// (such as BLOB_SCHEDULE) and comments are skipped.
+    /// Reads the flat `KEY: value` lines of a consensus config.yaml. Comments and nested entries
+    /// (such as BLOB_SCHEDULE) are skipped, except GAS_LIMIT_SCHEDULE.
     let parseConfigYaml (text: string) : Map<string, string> =
         text.Split('\n')
         |> Array.choose (fun line ->
@@ -437,6 +532,14 @@ module ChainSpec =
                     if value.Length = 0 then None else Some(line.Substring(0, i).Trim(), value)
                 | _ -> None)
         |> Map.ofArray
+        |> fun m ->
+            // GAS_LIMIT_SCHEDULE is nested: it goes in as one value, in GasLimitSchedule.text's
+            // form. One that cannot be read is left out; the start reports it
+            // (ChainSource.GasLimitSchedule).
+            match GasLimitSchedule.tryParseYaml text with
+            | Ok(ValueSome s) -> m.Add(GasLimitSchedule.Key, GasLimitSchedule.text s)
+            | Ok ValueNone -> m
+            | Error _ -> m.Remove GasLimitSchedule.Key
 
     /// What checkPinnedAt accepted.
     type PinMatch =
@@ -518,6 +621,9 @@ module ChainSpec =
             [
                 for KeyValue(k, pv) in pinned do
                     match fromNode.TryFind k with
+                    // Not a pin: nodes may lack the schedule or have a newer one, and it only
+                    // sets a default the operator can override (GasLimitSchedule.differs warns).
+                    | _ when k = GasLimitSchedule.Key -> ()
                     | Some _ when List.contains k awaitedEpochKeys -> ()
                     | Some nv when normalize nv <> normalize pv -> $"{k}: pinned {pv}, beacon node {nv}"
                     | None when List.contains k mustMatch -> $"{k}: pinned {pv}, beacon node does not report it"

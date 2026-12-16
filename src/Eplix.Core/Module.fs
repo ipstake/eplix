@@ -75,7 +75,7 @@ type KeyDefaults =
     }
 
     /// The default gas limit of a duty in `epoch`.
-    member d.GasLimitAt(_epoch: Epoch) : uint64 = d.GasLimit
+    member d.GasLimitAt(epoch: Epoch) : uint64 = defaultValueArg (d.GasLimitSchedule.At epoch) d.GasLimit
 
     /// The gas limit of a duty in `epoch` for a key: its own setting, else the default.
     member d.GasLimitFor(own: uint64 voption, epoch: Epoch) : uint64 =
@@ -84,15 +84,24 @@ type KeyDefaults =
         | ValueNone -> d.GasLimitAt epoch
 
 module KeyDefaults =
-    /// The defaults of a config. An error is the chain config's GAS_LIMIT_SCHEDULE.
+    /// The default gas limit for a log line: "60000000", or with a schedule
+    /// "60000000, from epoch 143616 200000000".
+    let describeGasLimit (d: KeyDefaults) : string =
+        let later = d.GasLimitSchedule.Entries |> Array.map (fun struct (e, g) -> $", from epoch {e} {g}")
+        string d.GasLimit + System.String.Concat later
+
+    /// The defaults of a config. An error is the chain config's GAS_LIMIT_SCHEDULE, which is
+    /// read and checked also when gas_limit is set.
     let ofConfig (config: CoreConfig) : Result<KeyDefaults, string> =
-        Ok
+        config.Chain.GasLimitSchedule
+        |> Result.map (fun schedule ->
             {
                 FeeRecipient = config.FeeRecipient
                 Graffiti = config.Graffiti
                 GasLimit = defaultValueArg config.GasLimit Config.DefaultGasLimit
-                GasLimitSchedule = GasLimitSchedule.Empty
-            }
+                // An explicit gas_limit wins over the schedule at every epoch.
+                GasLimitSchedule = (if config.GasLimit.IsSome then GasLimitSchedule.Empty else schedule)
+            })
 
 /// What the scheduler shares with a duty extension.
 type SchedulerView =

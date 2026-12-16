@@ -215,6 +215,15 @@ let private check (args: string list) =
                 Console.Error.WriteLine e
                 false
 
+        let gasLimitOk =
+            match KeyDefaults.ofConfig config with
+            | Ok d ->
+                Console.Out.WriteLine $"default gas limit: {KeyDefaults.describeGasLimit d}"
+                true
+            | Error e ->
+                Console.Error.WriteLine $"{config.Chain.Describe}: {e}"
+                false
+
         let results = modules |> List.map (fun m -> m.Name, m.Check log)
 
         for name, r in results do
@@ -222,7 +231,7 @@ let private check (args: string list) =
             | Ok summary -> Console.Out.WriteLine $"module {name}: {summary}"
             | Error es -> Console.Error.WriteLine $"""module {name}: {String.Join("; ", es)}"""
 
-        if proposerOk && results |> List.forall (fun (_, r) -> Result.isOk r) then 0 else 1
+        if proposerOk && gasLimitOk && results |> List.forall (fun (_, r) -> Result.isOk r) then 0 else 1
 
 /// Imports an EIP-3076 file into the slashing DB of a data dir. A new DB takes the file's
 /// genesis validators root; an existing one must match it, and so must the root the chain pins

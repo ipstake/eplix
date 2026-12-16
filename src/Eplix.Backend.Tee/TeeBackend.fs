@@ -109,10 +109,25 @@ module Mapping =
         // build does not know: the runner could not sign.
         | _ -> Failed(Internal why)
 
+    /// The gas limit a duty asks the signer to sign, for the two kinds that carry one.
+    let private gasLimitOf (duty: Duty) =
+        match duty with
+        | Duty.ValidatorRegistration r -> ValueSome r.GasLimit
+        | Duty.ProposerPreferences p -> ValueSome p.TargetGasLimit
+        | _ -> ValueNone
+
     /// The outcome of a refusal; `haPeer` is modules.tee.ha_peer.
     let toOutcomeWith (haPeer: bool) (runner: string) (duty: Duty) (r: Wire.Refusal) : SignOutcome =
         let s = Wire.Status.name r.Code
-        let why = if r.Detail = "" then $"{runner}: {s}" else $"{runner}: {s}: {r.Detail}"
+
+        let why =
+            match gasLimitOf duty with
+            // The VC cannot read the signer's bounds: HEALTH and the setup state carry only
+            // hashes of the locked config. So the refusal names the bounds and both ways out.
+            | ValueSome g when r.Code = Wire.Status.PolicyGasLimit ->
+                $"{runner}: {s}: gas limit {g} is outside the signer's locked builder_gas_limit_min to builder_gas_limit_max; set gas_limit inside that range, or change it with a locked setup update"
+            | _ -> if r.Detail = "" then $"{runner}: {s}" else $"{runner}: {s}: {r.Detail}"
+
         byCode haPeer duty why r
 
     /// toOutcomeWith without ha_peer.

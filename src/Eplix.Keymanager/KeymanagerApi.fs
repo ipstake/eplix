@@ -519,7 +519,14 @@ let handle (ctx: Context) (req: Request) (ct: CancellationToken) : Task<Response
                                 req.Body
                                 "gas_limit"
                                 (fun s ->
-                                    (defaultValueArg s.GasLimit d.GasLimit).ToString(CultureInfo.InvariantCulture))
+                                    // The value in use now: the key's own, else the default of the
+                                    // current epoch (the chain's GAS_LIMIT_SCHEDULE moves it).
+                                    let epoch =
+                                        match ctx.Core.Clock.CurrentSlot with
+                                        | ValueSome slot -> ctx.Core.Spec.EpochOf slot
+                                        | ValueNone -> 0UL
+
+                                    d.GasLimitFor(s.GasLimit, epoch).ToString(CultureInfo.InvariantCulture))
                                 gasLimit
                                 (fun s -> { s with GasLimit = ValueNone })
                     | ValueSome pk, "graffiti" ->

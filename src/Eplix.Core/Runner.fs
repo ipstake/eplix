@@ -313,7 +313,7 @@ module Runner =
                             Spec = spec
                             Awaited = m.Awaited
                             Epoch = defaultValueArg epoch 0UL
-                            Warnings = []
+                            Warnings = GasLimitSchedule.differs pinned values |> ValueOption.toList
                         }
                 | diffs ->
                     Error $"""the genesis or slot timing of {what} differs from the pin: {String.Join("; ", diffs)}"""
@@ -396,6 +396,10 @@ module Runner =
                         r
                         |> Result.map (fun c ->
                             nodes.SetAwaitedForks(b, c.Awaited, c.Epoch)
+
+                            for w in c.Warnings do
+                                opts.Log.Warn $"beacon node {b.Name}: {w}"
+
                             c.Genesis, c.Spec)
                 }
 
@@ -579,6 +583,11 @@ module Runner =
             | Error e -> return Error e
             | Ok(defaults, dataDir) ->
                 use _ = dataDir
+
+                if defaults.GasLimitSchedule.Entries.Length > 0 then
+                    log.Info
+                        $"default gas limit: {KeyDefaults.describeGasLimit defaults} ({config.Chain.Describe}, GAS_LIMIT_SCHEDULE); a key's own gas limit and the config's gas_limit win"
+
                 let pinned = config.Chain.Pinned
                 let slashedKeys = SlashedKeys(dataDir.Path)
                 let slashedLoad = slashedKeys.Load()

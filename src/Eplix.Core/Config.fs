@@ -70,17 +70,24 @@ type ChainSource =
     /// A consensus config.yaml file, for devnets and other chains.
     | File of string
 
-    /// The pinned `KEY: value` pairs. Reads the file of a File source.
-    member c.Pinned: Map<string, string> =
+    /// The config.yaml text. Reads the file of a File source.
+    member private c.Text: string =
         match c with
         | Network name ->
             match Networks.configYaml name with
-            | ValueSome text -> ChainSpec.parseConfigYaml text
+            | ValueSome text -> text
             | ValueNone -> failwith $"no built-in network {name}"
-        | File path -> ChainSpec.parseConfigYaml (System.IO.File.ReadAllText path)
+        | File path -> System.IO.File.ReadAllText path
+
+    /// The pinned `KEY: value` pairs. Reads the file of a File source.
+    member c.Pinned: Map<string, string> = ChainSpec.parseConfigYaml c.Text
 
     /// The chain's GAS_LIMIT_SCHEDULE, checked. Reads the file of a File source.
-    member c.GasLimitSchedule: Result<GasLimitSchedule, string> = Ok GasLimitSchedule.Empty
+    member c.GasLimitSchedule: Result<GasLimitSchedule, string> =
+        let text = c.Text
+
+        GasLimitSchedule.parseYaml text
+        |> Result.bind (GasLimitSchedule.checkFork (ChainSpec.parseConfigYaml text))
 
     /// For messages: "network hoodi" or "chain config <path>".
     member c.Describe =

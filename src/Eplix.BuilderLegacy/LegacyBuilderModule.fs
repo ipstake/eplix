@@ -94,7 +94,9 @@ type Registrations(core: CoreServices, settings: Settings) =
 
     let builderOn (s: KeySettings) = defaultValueArg s.BuilderEnabled settings.Enabled
 
-    let wanted (k: RegisteredKey) : Wanted voption =
+    /// What a key registers in `epoch`. A registration serves the proposals from now until the
+    /// next one, an epoch later, so the default gas limit is that of the epoch it is sent in.
+    let wanted (epoch: Epoch) (k: RegisteredKey) : Wanted voption =
         let s = k.Settings
 
         let fee =
@@ -108,7 +110,7 @@ type Registrations(core: CoreServices, settings: Settings) =
             ValueSome
                 {
                     Fee = f
-                    GasLimit = defaultValueArg s.GasLimit core.Defaults.GasLimit
+                    GasLimit = core.Defaults.GasLimitFor(s.GasLimit, epoch)
                 }
         | ValueNone ->
             if lock gate (fun () -> noFee.Add k.Key) then
@@ -118,11 +120,11 @@ type Registrations(core: CoreServices, settings: Settings) =
 
     /// The keys to register: active, with an index (relays know only validators on chain), the
     /// builder flow on, and a fee recipient.
-    let candidates () =
+    let candidates (epoch: Epoch) =
         core.Registry.Active
         |> List.choose (fun k ->
             if k.Index.IsSome && builderOn k.Settings then
-                match wanted k with
+                match wanted epoch k with
                 | ValueSome w -> Some(k.Key, w)
                 | ValueNone -> None
             else
@@ -158,7 +160,7 @@ type Registrations(core: CoreServices, settings: Settings) =
     /// One epoch: sign what is new or changed, then send every registration.
     member _.RunEpoch(epoch: Epoch, ct: CancellationToken) : Task =
         task {
-            let keys = candidates ()
+            let keys = candidates epoch
 
             let stale =
                 lock gate (fun () ->
