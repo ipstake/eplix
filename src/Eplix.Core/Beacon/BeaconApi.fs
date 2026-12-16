@@ -1467,19 +1467,23 @@ type BeaconClient
     /// when the blobs go with it (Eth-Blob-Data-Included: true), else the signed envelope alone.
     /// SSZ first, JSON when the node refuses SSZ (415). A node answers 200 only after it has
     /// broadcast the envelope with its data columns and imported the payload, which can take
-    /// longer than the request timeout. `wait`, when longer than the request timeout, is how
-    /// long the whole call waits instead, counted on `time` (the clock the caller's slot
-    /// deadline comes from; default: the system clock). Timeout does not say the node dropped
-    /// the envelope: HasExecutionPayloadEnvelope tells.
+    /// longer than the request timeout. With `until`, the whole call waits until that time on
+    /// `time` (the clock the caller's slot deadline comes from; default: the system clock), and
+    /// at least the request timeout. It is a point in time, so a send to a second node after a
+    /// first one timed out has what is left, not a new full wait. Timeout does not say the node
+    /// dropped the envelope: HasExecutionPayloadEnvelope tells.
     member _.PublishExecutionPayloadEnvelope
-        (signed: Publication, blobsIncluded: bool, ct: CancellationToken, ?wait: TimeSpan, ?time: TimeProvider)
+        (signed: Publication, blobsIncluded: bool, ct: CancellationToken, ?until: DateTimeOffset, ?time: TimeProvider)
         : Task<Result<unit, ApiError>> =
         task {
-            use timer =
-                new CancellationTokenSource(
-                    max requestTimeout (defaultArg wait requestTimeout),
-                    defaultArg time TimeProvider.System
-                )
+            let time = defaultArg time TimeProvider.System
+
+            let wait =
+                match until with
+                | Some t -> max requestTimeout (t - time.GetUtcNow())
+                | None -> requestTimeout
+
+            use timer = new CancellationTokenSource(wait, time)
 
             use cts = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token)
             // The timer bounds both tries, so the sends themselves have no limit of their own.

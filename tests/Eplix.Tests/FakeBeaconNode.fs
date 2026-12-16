@@ -1090,10 +1090,36 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                         else
                             publishedEnvelopes.Enqueue((header "Eth-Blob-Data-Included", contentType, bodyBytes))
                             order.Enqueue "envelope"
-                            // The envelope of the latest block the node built.
-                            if not this.EnvelopeLost && not envelopes.IsEmpty then
-                                let env = envelopes[Seq.max envelopes.Keys]
+                            // Kept under the block root the envelope names. A JSON body is
+                            // taken for the envelope of the latest block the node built.
+                            let sent =
+                                if contentType <> "application/octet-stream" then
+                                    None
+                                elif header "Eth-Blob-Data-Included" = "true" then
+                                    match
+                                        Ssz.deserialize
+                                            (Schemas.Gloas.signedExecutionPayloadEnvelopeContents preset)
+                                            bodyBytes
+                                    with
+                                    | Ok v -> Some (Codec.fields (Codec.fields v).[0]).[0]
+                                    | Error _ -> None
+                                else
+                                    match
+                                        Ssz.deserialize (Schemas.Gloas.signedExecutionPayloadEnvelope preset) bodyBytes
+                                    with
+                                    | Ok v -> Some (Codec.fields v).[0]
+                                    | Error _ -> None
+
+                            let kept =
+                                match sent with
+                                | Some env -> Some env
+                                | None when envelopes.IsEmpty -> None
+                                | None -> Some envelopes[Seq.max envelopes.Keys]
+
+                            match kept with
+                            | Some env when not this.EnvelopeLost ->
                                 imported[Hex.encodeArray (Codec.asBytes (Codec.fields env).[3])] <- env
+                            | _ -> ()
 
                             do! (this.EnvelopeReply()).WaitAsync ct
                             return new HttpResponseMessage(HttpStatusCode.OK)
