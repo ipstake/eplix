@@ -902,46 +902,131 @@ let tests =
                     Expect.isTrue (r.Lines |> Seq.exists (fun l -> l.Contains "below its minimum")) "logged"
                 })
 
-            testT "a self-build bid paying another fee recipient is not signed" (fun () ->
+            testT "a self-build bid with fee_recipient zero and a payload paying the key is signed" (fun () ->
+                task {
+                    // Lighthouse's self-build bid: fee_recipient zero, value 0. The bid's
+                    // fee_recipient is where a builder payment goes; the execution fees go to the
+                    // payload's fee_recipient, which is checked.
+                    let h = gloasHarness 1UL
+                    addValidators h
+                    h.Node.Proposals[10UL] <- 3UL
+                    let r = start h Settings.Default None false
+                    do! runProposals h r 10UL (fun () -> h.Node.Published.Count)
+                    do! waitForLog r.Lines "the envelope of slot 10" (fun () -> h.Node.PublishedEnvelopes.Count > 0)
+                    do! r.Stop()
+                    let _, _, bytes = Seq.last h.Node.Published
+                    let bid = bidOfSigned (signedBlockOf h bytes)
+                    Expect.equal bid.BuilderIndex UInt64.MaxValue "self-built"
+                    Expect.equal bid.FeeRecipient (Array.zeroCreate 20) "the bid pays zero"
+                    Expect.equal h.Node.PublishedEnvelopes.Count 1 "envelope signed"
+                })
+
+            testT "a self-build bid's fee_recipient is not checked" (fun () ->
                 task {
                     let h = gloasHarness 1UL
                     addValidators h
                     h.Node.Proposals[10UL] <- 3UL
                     h.Node.SelfBuildFeeRecipient <- Some(hex "0x00000000000000000000000000000000000000bb")
                     let r = start h Settings.Default None false
-                    let! why = proposalFails h r 10UL 10UL
+                    do! runProposals h r 10UL (fun () -> h.Node.Published.Count)
+                    do! waitForLog r.Lines "the envelope of slot 10" (fun () -> h.Node.PublishedEnvelopes.Count > 0)
                     do! r.Stop()
-                    Expect.stringContains why "not the key's fee recipient" "reason"
-                    Expect.equal h.Node.BuilderConfigs.Count 2 "asked again for a local block, which pays the same"
-
-                    Expect.isEmpty
-                        (h.Node.Published |> Seq.filter (fun (v, _, _) -> v = "gloas") |> List.ofSeq)
-                        "no block signed"
-
-                    Expect.equal h.Node.PublishedEnvelopes.Count 0 "no envelope"
-
-                    Expect.isTrue
-                        (r.Db.Marks(pubkeyOf 3).IsNone || (r.Db.Marks(pubkeyOf 3)).Value.Block.IsNone)
-                        "no block mark"
+                    Expect.equal h.Node.BuilderConfigs.Count 1 "asked once"
+                    Expect.equal h.Node.PublishedEnvelopes.Count 1 "envelope signed"
                 })
 
-            testT "a self-built envelope paying another fee recipient is not signed" (fun () ->
+            testT "a self-build bid with a value is not signed" (fun () ->
                 task {
                     let h = gloasHarness 1UL
                     addValidators h
                     h.Node.Proposals[10UL] <- 3UL
-                    h.Node.EnvelopeFeeRecipient <- Some(hex "0x00000000000000000000000000000000000000bb")
+                    h.Node.SelfBuildBidValue <- 1UL
                     let r = start h Settings.Default None false
                     let! why = proposalFails h r 10UL 10UL
                     do! r.Stop()
-                    Expect.stringContains why "the envelope pays 0x00000000000000000000000000000000000000bb" "reason"
+                    Expect.stringContains why "a self-build bid with a value" "reason"
+                    Expect.isEmpty (List.ofSeq h.Node.Published) "no block signed"
+                })
 
-                    Expect.equal
-                        (bidOfSigned (signedBlockOf h (let _, _, b = Seq.last h.Node.Published in b))).FeeRecipient
-                        fee
-                        "the block's bid pays the key"
+            testList
+                "a self-built payload paying another fee recipient is refused before any signature"
+                [
+                    for includePayload in [ true; false ] ->
+                        testT $"include_payload {includePayload}" (fun () ->
+                            task {
+                                let h = gloasHarness 1UL
+                                addValidators h
+                                h.Node.Proposals[10UL] <- 3UL
+                                h.Node.EnvelopeFeeRecipient <- Some(hex "0x00000000000000000000000000000000000000bb")
 
-                    Expect.equal h.Node.PublishedEnvelopes.Count 0 "no envelope signed"
+                                let r =
+                                    start
+                                        h
+                                        { Settings.Default with
+                                            IncludePayload = includePayload
+                                        }
+                                        None
+                                        false
+
+                                let! why = proposalFails h r 10UL 10UL
+                                do! r.Stop()
+
+                                Expect.stringContains
+                                    why
+                                    "the payload pays 0x00000000000000000000000000000000000000bb, not the key's fee recipient"
+                                    "reason"
+
+                                Expect.isEmpty (List.ofSeq h.Node.Published) "no block signed"
+                                Expect.equal h.Node.PublishedEnvelopes.Count 0 "no envelope signed"
+
+                                Expect.isTrue
+                                    (r.Db.Marks(pubkeyOf 3).IsNone || (r.Db.Marks(pubkeyOf 3)).Value.Block.IsNone)
+                                    "no block mark"
+                            })
+                ]
+
+            testT "a self-build that pays another fee recipient loses to another node's good block" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    addValidators h
+                    h.Node.Proposals[10UL] <- 3UL
+                    // The node with the higher value pays someone else; the second node pays the key.
+                    h.Node.EnvelopeFeeRecipient <- Some(hex "0x00000000000000000000000000000000000000bb")
+                    h.Node.GloasPayloadValue <- 5000UL
+                    let second, r = startTwo 5.0 BroadcastTopic.All ignore h
+                    do! h.RunSlots(0UL, 10UL)
+
+                    do!
+                        waitForLog r.Lines "the outcome of slot 10" (fun () ->
+                            second.PublishedEnvelopes.Count > 0
+                            || r.Gloas.Events
+                               |> Seq.exists (fun e ->
+                                   match e with
+                                   | ProposalFailed(10UL, _) -> true
+                                   | _ -> false))
+
+                    do! r.Stop()
+
+                    let failures =
+                        r.Gloas.Events
+                        |> Seq.choose (fun e ->
+                            match e with
+                            | ProposalFailed(_, why) -> Some why
+                            | _ -> None)
+                        |> List.ofSeq
+
+                    Expect.isEmpty failures "the proposal did not fail"
+                    Expect.equal second.BuilderConfigs.Count 1 "asked once"
+                    let _, _, bytes = Seq.head second.PublishedEnvelopes
+
+                    match
+                        Ssz.deserialize (Schemas.Gloas.signedExecutionPayloadEnvelopeContents h.Node.Preset) bytes
+                    with
+                    | Ok v ->
+                        let envelope = (Codec.fields (Codec.fields v).[0]).[0]
+                        let payload = (Codec.fields envelope).[0]
+                        Expect.equal (Codec.asBytes (Codec.fields payload).[1]) fee "the payload pays the key"
+                    | Error e -> failtestf "published envelope does not decode: %s" e
                 })
 
             testT "a self-built envelope with another block hash than the bid is not signed" (fun () ->
