@@ -750,14 +750,39 @@ type GloasDuties(core: CoreServices, settings: Settings) =
             BodyRoot = Root.Of(Ssz.hashTreeRoot (Schemas.Gloas.beaconBlockBody preset) b[4])
         }
 
+    /// Checks a self-build's payload against its bid and the key. ValueSome: the reason to refuse.
+    /// The payload must pay the key's fee recipient (when the key has one) and be the payload the
+    /// bid commits to. It hashes nothing, so `check` can run it on every node's answer.
+    let payloadProblem (d: ProposerDuty) (bid: Gloas.Bid) (env: Ssz.SszValue) : string voption =
+        let e = Gloas.f env
+        let payload = Gloas.f e[0]
+        let fee = feeRecipientOf d.PubKey |> ValueOption.bind addressBytes
+
+        if fee.IsSome && not (Gloas.same (Codec.asBytes payload[1]) fee.Value) then
+            ValueSome $"the payload pays {Hex.encodeArray (Codec.asBytes payload[1])}, not the key's fee recipient"
+        elif not (Gloas.same (Codec.asBytes payload[12]) bid.BlockHash) then
+            ValueSome $"the envelope's block hash {Hex.encodeArray (Codec.asBytes payload[12])} is not the bid's"
+        elif
+            Codec.asU payload[7] <> bid.GasLimit
+            || not (Gloas.same (Codec.asBytes payload[0]) bid.ParentBlockHash)
+            || not (Gloas.same (Codec.asBytes payload[5]) bid.PrevRandao)
+        then
+            ValueSome "the envelope's gas limit, parent hash or prev_randao is not the bid's"
+        else
+            ValueNone
+
     /// Checks a produced block before the VC signs it. Error: the reason. It runs on
     /// every node's answer before the choice, so it hashes nothing: slot, proposer and parent are
     /// read from the block, and the body root is computed once, for the chosen block.
-    /// Every bid, self-built ones too, must pay the key's fee recipient: a node that missed
-    /// prepare_beacon_proposer, or lies, builds with its own. A key with no fee recipient (not
-    /// even the default) has nothing to compare against; a key whose fee recipient does not
-    /// decode as an address gets no block signed. The bid's gas_limit is not checked
-    /// against the key's target: the EL moves the limit toward the target by at most 1/1024 of
+    /// An external builder's bid must pay the key's fee recipient: a node that missed
+    /// prepare_beacon_proposer, or lies, takes bids for another one. A self-build bid's
+    /// fee_recipient is not checked: it is where a builder payment goes, and a self-build bid pays
+    /// none (value 0; Lighthouse sets it to zero). A self-build pays the execution fees through
+    /// its payload: a payload that came with the block is checked here, so a node with a bad one
+    /// loses to another node's good block, and envelopeProblem checks every payload before the
+    /// block is signed. A key with no fee recipient (not even the default) has nothing to compare
+    /// against; a key whose fee recipient does not decode as an address gets no block signed. The
+    /// bid's gas_limit is not checked against the key's target: the EL moves the limit toward the target by at most 1/1024 of
     /// the parent's limit per block, and the VC does not have the parent's limit.
     let check (d: ProposerDuty) (config: BuilderConfig) (p: ProducedBlockV4) : Result<Gloas.Bid, string> =
         let b = Gloas.f p.Block
@@ -778,10 +803,18 @@ type GloasDuties(core: CoreServices, settings: Settings) =
             Error $"the bid is for slot {bid.Slot}"
         elif bid.ParentBlockRoot <> parent then
             Error $"the bid builds on block {bid.ParentBlockRoot.Hex}, the block's parent is {parent.Hex}"
+        elif bid.BuilderIndex = Gloas.selfBuild then
+            if bid.Value <> 0UL then
+                Error "a self-build bid with a value"
+            else
+                match p.Included with
+                | ValueSome(struct (env, _, _)) ->
+                    match payloadProblem d bid env with
+                    | ValueSome why -> Error why
+                    | ValueNone -> Ok bid
+                | ValueNone -> Ok bid
         elif fee.IsSome && not (Gloas.same fee.Value bid.FeeRecipient) then
             Error $"the bid pays {Hex.encodeArray bid.FeeRecipient}, not the key's fee recipient"
-        elif bid.BuilderIndex = Gloas.selfBuild then
-            if bid.Value <> 0UL then Error "a self-build bid with a value" else Ok bid
         else
             match p.BuilderUrl, core.Builder() with
             | ValueSome url, ValueSome hooks ->
@@ -798,6 +831,29 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                         $"a p2p bid of {bid.Value} Gwei (execution payment {bid.ExecutionPayment} not counted), below the minimum {config.P2pMinBid}"
                 else
                     Ok bid
+
+    /// Checks a self-built envelope against its block, its bid and the key, before the block is
+    /// signed. ValueSome: the reason to refuse. The envelope must belong to the block, and its
+    /// payload must pass payloadProblem.
+    let envelopeProblem
+        (d: ProposerDuty)
+        (bid: Gloas.Bid)
+        (h: BeaconBlockHeader)
+        (blockRoot: Root)
+        (env: Ssz.SszValue)
+        : string voption =
+        let e = Gloas.f env
+        let payload = Gloas.f e[0]
+
+        if
+            Codec.asU e[2] <> Gloas.selfBuild
+            || Root.Of(Codec.asBytes e[3]) <> blockRoot
+            || Root.Of(Codec.asBytes e[4]) <> h.ParentRoot
+            || Codec.asU payload[18] <> h.Slot
+        then
+            ValueSome "the envelope does not belong to the block"
+        else
+            payloadProblem d bid env
 
     let propose (d: ProposerDuty) (ct: CancellationToken) : Task<bool> =
         task {
@@ -893,214 +949,195 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                 | Ok(p, node, bid) ->
                     let h = header p.Block
                     let selfBuilt = bid.BuilderIndex = Gloas.selfBuild
-                    // The block is small and encodes here. On the thread pool while it is signed:
-                    // for an envelope that came with the block, its root and its encoding with the
-                    // blobs (2 MB), which the envelope needs once the block is out.
-                    let unsignedBlock =
-                        UnsignedPublication(
-                            Schemas.Gloas.signedBeaconBlock preset,
-                            (fun sg -> Ssz.Fields [| p.Block; sg |]),
-                            [ 1 ]
-                        )
-
-                    let early =
-                        match p.Included with
-                        | ValueSome(struct (env, proofs, blobs)) when selfBuilt ->
-                            let root =
-                                Task.Run(fun () ->
-                                    Root.Of(Ssz.hashTreeRoot (Schemas.Gloas.executionPayloadEnvelope preset) env))
-
-                            let encoding =
-                                Task.Run(fun () ->
-                                    UnsignedPublication(
-                                        Schemas.Gloas.signedExecutionPayloadEnvelopeContents preset,
-                                        (fun sg -> Ssz.Fields [| Ssz.Fields [| env; sg |]; proofs; blobs |]),
-                                        [ 0; 1 ]
-                                    ))
-
-                            ValueSome(struct (env, root, encoding))
-                        | _ -> ValueNone
-
-                    match! pipeline.Sign(request d.PubKey Priority.High deadline (Duty.Block h), ct) with
-                    | Signed s ->
-                        let signedBlock = unsignedBlock.WithSignature s.Bytes
-
-                        let publish (b: BeaconClient) =
-                            match p.BuilderUrl with
-                            | ValueSome url -> b.PublishBlock("gloas", signedBlock, ct, url)
-                            | ValueNone -> b.PublishBlock("gloas", signedBlock, ct)
-
-                        match! nodes.Broadcast(publish, NodeRole.BlockPublish, BroadcastTopic.Blocks) with
-                        | Error e -> return fail Metrics.Reason.Submit $"publish: {e.Describe}"
-                        | Ok() ->
-                            let root = Codec.hashBeaconBlockHeader h
-                            note (BlockProposed(slot, root, selfBuilt))
-
-                            log.Info
-                                $"""slot {slot}: block {root.Hex} proposed by {d.PubKey.Short}, {(if selfBuilt then "self-built" else $"bid of builder {bid.BuilderIndex}")}"""
-
+                    // A self-build pays the execution fees through the payload, not the bid, so
+                    // its envelope is checked before the block is signed: the block commits to the
+                    // payload through the bid's block hash, and a payload that pays someone else
+                    // gets no signature at all. Without include_payload the envelope comes from
+                    // the node that built it, before the block is signed.
+                    let! selfEnvelope =
+                        task {
                             if not selfBuilt then
-                                // The winning builder releases the envelope.
-                                return true
+                                return Ok ValueNone
                             else
-                                let! envelope =
+                                let blockRoot = Codec.hashBeaconBlockHeader h
+
+                                let! got =
                                     task {
                                         match p.Included with
                                         | ValueSome(struct (env, _, _)) -> return Ok env
                                         | ValueNone ->
-                                            match! node.ExecutionPayloadEnvelope(slot, root, preset, ct) with
+                                            match! node.ExecutionPayloadEnvelope(slot, blockRoot, preset, ct) with
                                             | Ok env -> return Ok env
                                             | Error e -> return Error $"envelope: {e.Describe}"
                                     }
 
-                                match envelope with
-                                | Error why -> return fail Metrics.Reason.BeaconNode why
+                                match got with
+                                | Error why -> return Error why
                                 | Ok env ->
-                                    let e = Gloas.f env
-                                    let payload = Gloas.f e[0]
+                                    match envelopeProblem d bid h blockRoot env with
+                                    | ValueSome why -> return Error why
+                                    | ValueNone -> return Ok(ValueSome env)
+                        }
 
-                                    if
-                                        Codec.asU e[2] <> Gloas.selfBuild
-                                        || Root.Of(Codec.asBytes e[3]) <> root
-                                        || Root.Of(Codec.asBytes e[4]) <> h.ParentRoot
-                                        || Codec.asU payload[18] <> slot
-                                    then
-                                        return
-                                            fail Metrics.Reason.BeaconNode "the envelope does not belong to the block"
-                                    // The payload must be the one the bid committed to, so it
-                                    // pays the fee recipient the bid check accepted.
-                                    elif not (Gloas.same (Codec.asBytes payload[1]) bid.FeeRecipient) then
-                                        return
-                                            fail
-                                                Metrics.Reason.BeaconNode
-                                                $"the envelope pays {Hex.encodeArray (Codec.asBytes payload[1])}, the bid {Hex.encodeArray bid.FeeRecipient}"
-                                    elif not (Gloas.same (Codec.asBytes payload[12]) bid.BlockHash) then
-                                        return
-                                            fail
-                                                Metrics.Reason.BeaconNode
-                                                $"the envelope's block hash {Hex.encodeArray (Codec.asBytes payload[12])} is not the bid's"
-                                    elif
-                                        Codec.asU payload[7] <> bid.GasLimit
-                                        || not (Gloas.same (Codec.asBytes payload[0]) bid.ParentBlockHash)
-                                        || not (Gloas.same (Codec.asBytes payload[5]) bid.PrevRandao)
-                                    then
-                                        return
-                                            fail
-                                                Metrics.Reason.BeaconNode
-                                                "the envelope's gas limit, parent hash or prev_randao is not the bid's"
-                                    else
-                                        let msg =
-                                            {
-                                                Schema = Schemas.Gloas.executionPayloadEnvelope preset
-                                                Value = env
-                                            }
+                    match selfEnvelope with
+                    | Error why -> return fail Metrics.Reason.BeaconNode why
+                    | Ok selfEnv ->
+                        // The block is small and encodes here. On the thread pool while it is signed:
+                        // for an envelope that came with the block, its root and its encoding with the
+                        // blobs (2 MB), which the envelope needs once the block is out.
+                        let unsignedBlock =
+                            UnsignedPublication(
+                                Schemas.Gloas.signedBeaconBlock preset,
+                                (fun sg -> Ssz.Fields [| p.Block; sg |]),
+                                [ 1 ]
+                            )
 
-                                        let duty = Duty.PayloadEnvelope(slot, msg)
+                        let early =
+                            match p.Included with
+                            | ValueSome(struct (env, proofs, blobs)) when selfBuilt ->
+                                let root =
+                                    Task.Run(fun () ->
+                                        Root.Of(Ssz.hashTreeRoot (Schemas.Gloas.executionPayloadEnvelope preset) env))
 
-                                        let! req =
+                                let encoding =
+                                    Task.Run(fun () ->
+                                        UnsignedPublication(
+                                            Schemas.Gloas.signedExecutionPayloadEnvelopeContents preset,
+                                            (fun sg -> Ssz.Fields [| Ssz.Fields [| env; sg |]; proofs; blobs |]),
+                                            [ 0; 1 ]
+                                        ))
+
+                                ValueSome(struct (env, root, encoding))
+                            | _ -> ValueNone
+
+                        match! pipeline.Sign(request d.PubKey Priority.High deadline (Duty.Block h), ct) with
+                        | Signed s ->
+                            let signedBlock = unsignedBlock.WithSignature s.Bytes
+
+                            let publish (b: BeaconClient) =
+                                match p.BuilderUrl with
+                                | ValueSome url -> b.PublishBlock("gloas", signedBlock, ct, url)
+                                | ValueNone -> b.PublishBlock("gloas", signedBlock, ct)
+
+                            match! nodes.Broadcast(publish, NodeRole.BlockPublish, BroadcastTopic.Blocks) with
+                            | Error e -> return fail Metrics.Reason.Submit $"publish: {e.Describe}"
+                            | Ok() ->
+                                let root = Codec.hashBeaconBlockHeader h
+                                note (BlockProposed(slot, root, selfBuilt))
+
+                                log.Info
+                                    $"""slot {slot}: block {root.Hex} proposed by {d.PubKey.Short}, {(if selfBuilt then "self-built" else $"bid of builder {bid.BuilderIndex}")}"""
+
+                                if not selfBuilt then
+                                    // The winning builder releases the envelope.
+                                    return true
+                                else
+                                    let env = selfEnv.Value
+
+                                    let msg =
+                                        {
+                                            Schema = Schemas.Gloas.executionPayloadEnvelope preset
+                                            Value = env
+                                        }
+
+                                    let duty = Duty.PayloadEnvelope(slot, msg)
+
+                                    let! req =
+                                        task {
+                                            match early with
+                                            // The root of this same envelope value, hashed ahead.
+                                            | ValueSome(struct (e, root, _)) when obj.ReferenceEquals(e, env) ->
+                                                let! r = root
+
+                                                return
+                                                    Duty.requestWithRoot spec gvr d.PubKey Priority.High deadline duty r
+                                            | _ -> return request d.PubKey Priority.High deadline duty
+                                        }
+
+                                    match! pipeline.Sign(req, ct) with
+                                    | Signed es ->
+                                        let signedEnv = Ssz.Fields [| env; Ssz.Bytes es.Bytes |]
+
+                                        // A node answers once it has broadcast and imported
+                                        // the envelope, so the wait runs until shortly
+                                        // before the slot ends, and a send that got no
+                                        // answer is not a failure yet.
+                                        let until = deadline - envelopeCheckWindow
+                                        let timedOut = ref false
+
+                                        let send (b: BeaconClient) (envelope: Publication) (blobs: bool) =
                                             task {
-                                                match early with
-                                                // The root of this same envelope value, hashed ahead.
-                                                | ValueSome(struct (e, root, _)) when obj.ReferenceEquals(e, env) ->
-                                                    let! r = root
+                                                let! r =
+                                                    b.PublishExecutionPayloadEnvelope(
+                                                        envelope,
+                                                        blobs,
+                                                        ct,
+                                                        until,
+                                                        clock.Time
+                                                    )
 
-                                                    return
-                                                        Duty.requestWithRoot
-                                                            spec
-                                                            gvr
-                                                            d.PubKey
-                                                            Priority.High
-                                                            deadline
-                                                            duty
-                                                            r
-                                                | _ -> return request d.PubKey Priority.High deadline duty
+                                                if r = Error ApiError.Timeout then
+                                                    timedOut.Value <- true
+
+                                                return r
                                             }
 
-                                        match! pipeline.Sign(req, ct) with
-                                        | Signed es ->
-                                            let signedEnv = Ssz.Fields [| env; Ssz.Bytes es.Bytes |]
-
-                                            // A node answers once it has broadcast and imported
-                                            // the envelope, so the wait runs until shortly
-                                            // before the slot ends, and a send that got no
-                                            // answer is not a failure yet.
-                                            let until = deadline - envelopeCheckWindow
-                                            let timedOut = ref false
-
-                                            let send (b: BeaconClient) (envelope: Publication) (blobs: bool) =
+                                        let! published =
+                                            match early with
+                                            | ValueSome(struct (_, _, encoding)) ->
+                                                // Stateless: the blobs go with it, so every node can take it.
                                                 task {
-                                                    let! r =
-                                                        b.PublishExecutionPayloadEnvelope(
-                                                            envelope,
-                                                            blobs,
-                                                            ct,
-                                                            until,
-                                                            clock.Time
+                                                    let! unsigned = encoding
+                                                    let contents = unsigned.WithSignature es.Bytes
+
+                                                    return!
+                                                        nodes.Broadcast(
+                                                            (fun b -> send b contents true),
+                                                            NodeRole.BlockPublish,
+                                                            BroadcastTopic.Blocks
                                                         )
-
-                                                    if r = Error ApiError.Timeout then
-                                                        timedOut.Value <- true
-
-                                                    return r
                                                 }
+                                            | ValueNone ->
+                                                // Stateful: only the node that built it holds the blobs.
+                                                send
+                                                    node
+                                                    (Publication.Of(
+                                                        Schemas.Gloas.signedExecutionPayloadEnvelope preset,
+                                                        signedEnv
+                                                    ))
+                                                    false
 
-                                            let! published =
+                                        match published with
+                                        | Ok() ->
+                                            note (EnvelopePublished(slot, root))
+                                            log.Info $"slot {slot}: payload envelope published"
+                                            return true
+                                        | Error err when timedOut.Value ->
+                                            let sentTo =
                                                 match early with
-                                                | ValueSome(struct (_, _, encoding)) ->
-                                                    // Stateless: the blobs go with it, so every node can take it.
-                                                    task {
-                                                        let! unsigned = encoding
-                                                        let contents = unsigned.WithSignature es.Bytes
+                                                | ValueSome _ ->
+                                                    nodes.NodesWith NodeRole.BlockPublish
+                                                    |> List.filter (fun b -> nodes.InUse b)
+                                                | ValueNone -> [ node ]
 
-                                                        return!
-                                                            nodes.Broadcast(
-                                                                (fun b -> send b contents true),
-                                                                NodeRole.BlockPublish,
-                                                                BroadcastTopic.Blocks
-                                                            )
-                                                    }
-                                                | ValueNone ->
-                                                    // Stateful: only the node that built it holds the blobs.
-                                                    send
-                                                        node
-                                                        (Publication.Of(
-                                                            Schemas.Gloas.signedExecutionPayloadEnvelope preset,
-                                                            signedEnv
-                                                        ))
-                                                        false
-
-                                            match published with
-                                            | Ok() ->
+                                            match! envelopeHeld sentTo root deadline ct with
+                                            | true ->
                                                 note (EnvelopePublished(slot, root))
-                                                log.Info $"slot {slot}: payload envelope published"
+
+                                                log.Warn
+                                                    $"slot {slot}: publish envelope: {err.Describe}, but the node holds the envelope; it counts as published"
+
                                                 return true
-                                            | Error err when timedOut.Value ->
-                                                let sentTo =
-                                                    match early with
-                                                    | ValueSome _ ->
-                                                        nodes.NodesWith NodeRole.BlockPublish
-                                                        |> List.filter (fun b -> nodes.InUse b)
-                                                    | ValueNone -> [ node ]
-
-                                                match! envelopeHeld sentTo root deadline ct with
-                                                | true ->
-                                                    note (EnvelopePublished(slot, root))
-
-                                                    log.Warn
-                                                        $"slot {slot}: publish envelope: {err.Describe}, but the node holds the envelope; it counts as published"
-
-                                                    return true
-                                                | false ->
-                                                    return
-                                                        fail
-                                                            Metrics.Reason.Submit
-                                                            $"publish envelope: {err.Describe}; a send timed out, and no node holds the envelope"
-                                            | Error err ->
-                                                return fail Metrics.Reason.Submit $"publish envelope: {err.Describe}"
-                                        | other ->
-                                            return
-                                                fail (Metrics.missReason other) $"envelope signature: {other.Describe}"
-                    | other -> return fail (Metrics.missReason other) $"block signature: {other.Describe}"
+                                            | false ->
+                                                return
+                                                    fail
+                                                        Metrics.Reason.Submit
+                                                        $"publish envelope: {err.Describe}; a send timed out, and no node holds the envelope"
+                                        | Error err ->
+                                            return fail Metrics.Reason.Submit $"publish envelope: {err.Describe}"
+                                    | other ->
+                                        return fail (Metrics.missReason other) $"envelope signature: {other.Describe}"
+                        | other -> return fail (Metrics.missReason other) $"block signature: {other.Describe}"
             | other -> return fail (Metrics.missReason other) $"RANDAO reveal: {other.Describe}"
         }
 

@@ -241,12 +241,17 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
     member val BuilderBidExecutionPayment = 0UL with get, set
     /// Signs a builder's bid message (default: the infinity signature).
     member val BidSigner: (Ssz.SszValue -> byte[]) option = None with get, set
-    /// fee_recipient of a self-build bid: this value when set, else the one the VC sent for the
-    /// proposer through prepare_beacon_proposer, else zero.
+    /// fee_recipient of a self-build bid: this value when set, else zero, as Lighthouse sets it
+    /// (the bid's fee_recipient is where a builder payment goes; a self-build pays none).
     member val SelfBuildFeeRecipient: byte[] option = None with get, set
+    /// value of a self-build bid in Gwei (default 0, as the spec requires).
+    member val SelfBuildBidValue = 0UL with get, set
+    /// execution_payload_value of a Gloas block in Wei.
+    member val GloasPayloadValue = 1000UL with get, set
     /// parent_block_root of every bid (default: the block's parent).
     member val BidParentRoot: Root option = None with get, set
-    /// fee_recipient and block_hash of the self-built envelope's payload (default: the bid's).
+    /// fee_recipient of the self-built envelope's payload (default: the one the VC sent for the
+    /// proposer through prepare_beacon_proposer, else zero) and its block_hash (default: the bid's).
     member val EnvelopeFeeRecipient: byte[] option = None with get, set
     member val EnvelopeBlockHash: byte[] option = None with get, set
     /// gas_limit, parent_hash and prev_randao of the self-built envelope's payload (default: the
@@ -970,14 +975,16 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                         let prevRandao = Array.create 32 0x44uy
                         let gasLimit = 60_000_000UL
 
+                        let preparedFee =
+                            match prepared.TryGetValue proposer with
+                            | true, fee when fee.Length = 20 -> fee
+                            | _ -> Array.zeroCreate 20
+
                         let bidFee =
                             match builderBid, this.SelfBuildFeeRecipient with
                             | Some fee, _ -> fee
                             | None, Some fee -> fee
-                            | None, None ->
-                                match prepared.TryGetValue proposer with
-                                | true, fee -> fee
-                                | _ -> Array.zeroCreate 20
+                            | None, None -> Array.zeroCreate 20
 
                         let bid =
                             match Ssz.zero Schemas.Gloas.executionPayloadBid with
@@ -995,7 +1002,9 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                                     f[6] <- Ssz.U 7UL
                                     f[8] <- Ssz.U this.BuilderBidValue
                                     f[9] <- Ssz.U this.BuilderBidExecutionPayment
-                                | None -> f[6] <- Ssz.U UInt64.MaxValue
+                                | None ->
+                                    f[6] <- Ssz.U UInt64.MaxValue
+                                    f[8] <- Ssz.U this.SelfBuildBidValue
 
                                 Ssz.Fields f
                             | v -> v
@@ -1031,7 +1040,7 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                             | Ssz.Fields f ->
                                 let payload = Codec.fields f[0]
                                 payload[0] <- Ssz.Bytes(defaultArg this.EnvelopeParentHash parentHash)
-                                payload[1] <- Ssz.Bytes(defaultArg this.EnvelopeFeeRecipient bidFee)
+                                payload[1] <- Ssz.Bytes(defaultArg this.EnvelopeFeeRecipient preparedFee)
                                 payload[5] <- Ssz.Bytes(defaultArg this.EnvelopePrevRandao prevRandao)
                                 payload[7] <- Ssz.U(defaultArg this.EnvelopeGasLimit gasLimit)
                                 payload[12] <- Ssz.Bytes(defaultArg this.EnvelopeBlockHash blockHash)
@@ -1050,7 +1059,7 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                             [
                                 "Eth-Consensus-Version", "gloas"
                                 "Eth-Execution-Payload-Included", (if included then "true" else "false")
-                                "Eth-Execution-Payload-Value", "1000"
+                                "Eth-Execution-Payload-Value", string this.GloasPayloadValue
                                 "Eth-Consensus-Block-Value", "2000"
                                 if builderBid.IsSome && hasBuilders then
                                     "Eth-Builder-Url", "https://builder.test"
@@ -1058,7 +1067,7 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
 
                         let fields (w: Utf8JsonWriter) =
                             w.WriteString("version", "gloas")
-                            w.WriteString("execution_payload_value", "1000")
+                            w.WriteString("execution_payload_value", string this.GloasPayloadValue)
                             w.WriteString("consensus_block_value", "2000")
                             w.WriteBoolean("execution_payload_included", included)
 
