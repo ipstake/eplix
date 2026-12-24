@@ -698,6 +698,7 @@ let tests =
                                         ReloadInterval = TimeSpan.Zero
                                         RotateWithin = TimeSpan.FromSeconds 300.0
                                         HaPeer = false
+                                        HaFirstWait = TimeSpan.FromMilliseconds 500.0
                                         Network = Attest.NetworkKind.Testnet
                                     }
 

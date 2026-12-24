@@ -145,6 +145,10 @@ type Refusal =
     /// SC_ERR_EQUIVOCATION), and the operator said another VC shares the
     /// keys (modules.tee.ha_peer): that peer won the duty. Skipped; the key keeps signing.
     | LostToPeer of string
+    /// A threshold group of an HA pair lost the duty while it held more than n - m signatures.
+    /// Each signer signs one message for the duty, so the peer cannot get m of the rest: neither
+    /// VC completes the duty. Skipped; the key keeps signing.
+    | SplitWithPeer of string
     | PolicyDenied of string
     /// A remote signer denied the request without a reason (Dirk's DENIED), or too few members
     /// of a group signed and at least one denied. Skipped, never retried, the key keeps signing.
@@ -164,6 +168,7 @@ type Refusal =
         match this with
         | Slashable why -> $"slashable: {why}"
         | LostToPeer why -> $"lost to an HA peer: {why}"
+        | SplitWithPeer why -> $"split with an HA peer: {why}"
         | PolicyDenied why -> $"policy: {why}"
         | Denied(why, t) -> $"denied: {why} ({t.Describe})"
         | NotReadyUntil(ValueSome e) -> $"not ready until epoch {e}"

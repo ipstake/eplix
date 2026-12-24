@@ -576,6 +576,11 @@ let tests =
                 | Error e -> failtestf "%A" e
 
                 Expect.isError (settings """, "ha_peer": "yes" """) "not a boolean"
+
+                let wait extra = settings extra |> Result.map (fun s -> s.HaFirstWait.TotalMilliseconds)
+                Expect.equal (wait "") (Ok 500.0) "ha_first_wait_ms default"
+                Expect.equal (wait """, "ha_peer": true, "ha_first_wait_ms": 250""") (Ok 250.0) "ha_first_wait_ms"
+                Expect.isError (wait """, "ha_first_wait_ms": 0""") "ha_first_wait_ms below its range"
             }
 
             testT "aggregates: a committee whose votes were all lost to the peer is skipped as lost_to_peer" (fun () ->

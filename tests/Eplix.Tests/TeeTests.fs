@@ -105,6 +105,9 @@ type FakeRunner(name: string, keys: (PubKey * byte[]) list) =
 
     member _.Calls = calls
 
+    /// Connections the pool reports up, of 1.
+    member val ConnectionsUp = 1 with get, set
+
     /// The sizes the module asked the pool of this runner to grow to, in order.
     member _.Grown = List.ofSeq grown
 
@@ -201,7 +204,7 @@ type FakeRunner(name: string, keys: (PubKey * byte[]) list) =
                                 | _ -> return Reply.Failure(Internal "the test registered no root for this payload")
                             | _ -> return Reply.Failure(Internal "not faked")
                     }
-            Up = fun () -> 1, 1
+            Up = fun () -> this.ConnectionsUp, 1
             LastError = fun () -> ""
             Connected = connected.Publish
             FirstUp = firstUp.Publish
@@ -323,6 +326,7 @@ let private teeSettings: TeeModule.Settings =
         ReloadInterval = TimeSpan.Zero
         RotateWithin = TimeSpan.FromSeconds 300.0
         HaPeer = false
+        HaFirstWait = TimeSpan.FromMilliseconds 500.0
         Network = Attest.NetworkKind.Testnet
     }
 
@@ -340,7 +344,11 @@ let private runnerCfg (n: string) : TeeModule.RunnerConfig =
     }
 
 /// Three fake runners with one share each of 2 of 3 keys, and a whole key on the first.
-let private teeSetLog (log: Log) =
+let internal teeSetOn
+    (make: (TeeModule.RunnerConfig * RunnerApi) list -> TeeModule.Settings -> TimeProvider -> Log -> TeeModule.TeeSet)
+    (change: TeeModule.Settings -> TeeModule.Settings)
+    (log: Log)
+    =
     let groupKeys = [ for s in 0..1 -> shamir (900 + s) 2 [ 1UL; 2UL; 3UL ] ]
     let whole = secretOf 77
 
@@ -363,17 +371,17 @@ let private teeSetLog (log: Log) =
                     }
                 ]
         }
+        |> change
 
     let set =
-        TeeModule.TeeSet(
-            [ for r, f in List.zip settings.Runners runners -> r, f.Api ],
-            settings,
-            TimeProvider.System,
-            log
-        )
+        make [ for r, f in List.zip settings.Runners runners -> r, f.Api ] settings TimeProvider.System log
 
     set, runners, groupKeys, whole
 
+let internal teeSetWith =
+    teeSetOn (fun runners settings time log -> TeeModule.TeeSet(runners, settings, time, log))
+
+let private teeSetLog (log: Log) = teeSetWith id log
 let private teeSet () = teeSetLog Log.none
 
 /// tee-signer's answer to a vote at or below a key's floor (server.go sign): FLOOR with the

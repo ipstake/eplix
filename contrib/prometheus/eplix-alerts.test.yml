@@ -97,6 +97,17 @@ tests:
       - {eval_time: 45m, alertname: EplixAttestationsMissedHigh, exp_alerts: []}
       - {eval_time: 30m, alertname: EplixNoDutiesCompleted, exp_alerts: []}
 
+  # The signers of an HA pair split between the two VCs: a real miss.
+  - interval: 1m
+    input_series:
+      - {series: 'eplix_duties_missed_total{job="eplix",instance="vc1",duty="attestation",reason="split_with_peer"}', values: '0x10 1x30'}
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: EplixDutiesMissed
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: vc1, duty: attestation, reason: split_with_peer}
+            exp_annotations: {summary: "Eplix on vc1 missed 1 attestation duties (split_with_peer)", runbook_url: "docs/runbook.md#eplixdutiesmissed"}
+
   - interval: 1m
     input_series:
       - {series: 'eplix_keys{job="eplix",instance="vc1",state="active"}', values: '0x60'}

@@ -223,9 +223,14 @@ module Metrics =
         let Paused = "paused"
 
         /// tee-signer refused because an HA peer signed the duty first (modules.tee.ha_peer).
-        /// The pair did the duty, so the shipped alerts leave these out.
+        /// The peer may have completed the duty, so the shipped alerts leave these out.
         [<Literal>]
         let LostToPeer = "lost_to_peer"
+
+        /// The signers split between the two VCs of an HA pair, so neither completed the duty.
+        /// The shipped alerts count these.
+        [<Literal>]
+        let SplitWithPeer = "split_with_peer"
 
     /// The miss reason for a signing outcome that is not a signature.
     let missReason (o: SignOutcome) =
@@ -233,6 +238,7 @@ module Metrics =
         | Refused(Slashable _) -> Reason.SlashingProtection
         | Refused(Paused _) -> Reason.Paused
         | Refused(LostToPeer _) -> Reason.LostToPeer
+        | Refused(SplitWithPeer _) -> Reason.SplitWithPeer
         | Refused _ -> Reason.Refused
         | Failed _ -> Reason.SignerError
         | Signed _
@@ -277,6 +283,17 @@ module Metrics =
         )
 
     let lostToPeer (kind: DutyKind) = haPeerLost.Add(1L, tag "duty" (dutyLabel kind))
+
+    /// Turns a deciding member of an HA pair's group did not use, so the next member decided, by
+    /// signer and reason: out (known to be unable to sign), slow (no answer within the wait), or
+    /// the kind of its refusal or failure (Threshold.outcomeKind with underscores).
+    let haTurnsPassed =
+        meter.CreateCounter<int64>(
+            "eplix_ha_turns_passed",
+            description = "Times a signer did not decide which VC of an HA pair gets a duty and the next one did"
+        )
+
+    let haTurnPassed (signer: string) (reason: string) = haTurnsPassed.Add(1L, tag "signer" signer, tag "reason" reason)
 
     let beaconRequest (node: string) (ok: bool) =
         beaconRequests.Add(1L, tag "node" node, tag "result" (if ok then "ok" else "error"))

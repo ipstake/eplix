@@ -19,6 +19,20 @@ type Member =
         Budget: TimeSpan
     }
 
+/// How a group of an HA pair (modules.tee.ha_peer) asks its members for a duty the signers
+/// protect against a second message. One member at a time decides which VC gets the duty, in the
+/// order of the share indices, which is the same on both VCs.
+type FirstSigner =
+    {
+        /// How long the member that decides may take before the next one does.
+        Wait: TimeSpan
+        /// Whether the member at a share index is known to be unable to sign now. It never decides.
+        Out: uint64 -> bool
+        /// Whether the request's key may still sign it. Asked before each send: a turn can end
+        /// seconds after the pipeline checked the key.
+        MaySign: SignRequest -> bool
+    }
+
 /// Checks combined signatures in batches. A burst of attestations gives hundreds of combined
 /// signatures within a few milliseconds; one random-linear-combination check (Bls.verifyBatch)
 /// costs about what a few single checks cost. While one batch is checked the next one queues,
@@ -230,6 +244,96 @@ type RepeatLimit<'K when 'K: equality and 'K: not null>(window: TimeSpan, capaci
                 overflow <- 0
                 ended.ToArray(), o)
 
+/// The turns of one request that two VCs of an HA pair compete for: the members in `order` decide
+/// one at a time which VC gets it. The VC whose message the deciding member signs asks the
+/// others (AskRest). Asked all at once, the members of an even group can split between the VCs,
+/// and neither gets enough signatures. Used by one reader, not thread safe.
+type private Turns
+    (
+        order: int[],
+        out: int -> bool,
+        waitFor: int -> TimeSpan,
+        ask: int -> unit,
+        passed: int -> string -> unit,
+        ct: CancellationToken
+    ) =
+    let asked = Array.zeroCreate<bool> order.Length
+    let heard = Array.zeroCreate<bool> order.Length
+    let mutable place = -1
+    let mutable wait = TimeSpan.Zero
+    let mutable turn: CancellationTokenSource | null = null
+
+    let endTurn () =
+        match turn with
+        | null -> ()
+        | t ->
+            t.Dispose()
+            turn <- null
+
+    let send i =
+        if not asked[i] then
+            asked[i] <- true
+            ask i
+
+    /// Per member position: whether it got the request.
+    member _.Asked = asked
+
+    /// Notes that the member at a position answered.
+    member _.Heard(i: int) = heard[i] <- true
+
+    /// How many members may still sign: no answer yet and not known to be out. A slow member
+    /// that was asked counts.
+    member _.Open =
+        let mutable count = 0
+
+        for i in order do
+            if not heard[i] && not (out i) then
+                count <- count + 1
+
+        count
+
+    /// The member that decides now, -1 once every member was asked.
+    member _.Decider = if isNull turn then -1 else order[place]
+
+    /// How long the deciding member has.
+    member _.Wait = wait
+
+    /// Ends with the turn, or with the caller's token.
+    member _.Token =
+        match turn with
+        | null -> ct
+        | t -> t.Token
+
+    /// Ends the turns and asks every member not asked yet.
+    member _.AskRest() =
+        endTurn ()
+
+        for i in order do
+            send i
+
+    /// The next member decides, passing over those known to be out. When none is left, every
+    /// member not asked yet is asked.
+    member this.Next() =
+        endTurn ()
+        place <- place + 1
+
+        while place < order.Length && out order[place] do
+            passed order[place] "out"
+            place <- place + 1
+
+        if place >= order.Length then
+            this.AskRest()
+        else
+            let i = order[place]
+            wait <- waitFor i
+            let t = CancellationTokenSource.CreateLinkedTokenSource ct
+            t.CancelAfter wait
+            turn <- t
+            send i
+
+    /// Ends the turns and asks no one.
+    member _.Stop() = endTurn ()
+
 module Threshold =
     /// The backends `create` made, so other parts can tell a threshold key from a whole key.
     let private groups = System.Runtime.CompilerServices.ConditionalWeakTable<Backend, string>()
@@ -248,6 +352,7 @@ module Threshold =
         | Denied _
         | Slashable _
         | LostToPeer _
+        | SplitWithPeer _
         | PolicyDenied _ -> true
         | _ -> false
 
@@ -265,6 +370,7 @@ module Threshold =
             | Denied _
             | Slashable _
             | LostToPeer _
+            | SplitWithPeer _
             | PolicyDenied _ -> 5
 
         refusals |> List.minBy rank
@@ -372,6 +478,7 @@ module Threshold =
         match r with
         | Slashable why -> Slashable(cleanReason why)
         | LostToPeer why -> LostToPeer(cleanReason why)
+        | SplitWithPeer why -> SplitWithPeer(cleanReason why)
         | PolicyDenied why -> PolicyDenied(cleanReason why)
         | Denied(why, t) -> Denied(cleanReason why, t)
         | BadRequest why -> BadRequest(cleanReason why)
@@ -414,6 +521,7 @@ module Threshold =
         | Partial _ -> "signed"
         | Refused(Slashable _) -> "slashable"
         | Refused(LostToPeer _) -> "lost to peer"
+        | Refused(SplitWithPeer _) -> "split with peer"
         | Refused(PolicyDenied _) -> "policy"
         | Refused(Denied _) -> "denied"
         | Refused(Refusal.NotReadyUntil _) -> "not ready"
@@ -671,9 +779,28 @@ module Threshold =
     let private setKey (chosen: struct (uint64 * BlsSignature)[]) =
         String.Join(',', chosen |> Array.map (fun struct (i, _) -> i))
 
-    /// `create` with the number of rate limit keys per member given, for tests.
-    let createWith
+    /// The duties a signer signs once and then refuses with another message: attestations and
+    /// blocks (slashing protection), PTC votes and payload envelopes (SC_ERR_EQUIVOCATION). Two
+    /// VCs of an HA pair compete for these.
+    let isContested (duty: Duty) =
+        match duty with
+        | Duty.Attestation _
+        | Duty.Block _
+        | Duty.PayloadAttestation _
+        | Duty.PayloadEnvelope _ -> true
+        | _ -> false
+
+    /// The pipeline's answer for a key whose state does not allow the duty.
+    let private notActive = Refused(PolicyDenied "key is not active")
+
+    /// How long a member may decide: `wait`, at most half of the time left for the request, so the
+    /// members after it have the other half.
+    let turnWait (wait: TimeSpan) (left: TimeSpan) = max (TimeSpan.FromMilliseconds 1.0) (min wait (left / 2.0))
+
+    /// The one constructor behind `create`, `createFirst` and `createWith`.
+    let private build
         (keysPerMember: int)
+        (first: FirstSigner voption)
         (name: string)
         (m: int)
         (members: Member list)
@@ -797,6 +924,18 @@ module Threshold =
                     log.Info
                         $"{name}: member {members[i].Backend.Name} waits for the floor of {req.Key.Short} until epoch {until}: the {Metrics.dutyLabel req.Duty.Kind} is skipped{more}"
 
+        /// Logs that member i, which decides which VC of an HA pair gets the duty, gave no answer
+        /// within `wait`. Same limit as the failure lines.
+        let memberSlow (i: int) (req: SignRequest) (wait: TimeSpan) =
+            if log.MinLevel <= LogLevel.Warn then
+                let struct (write, count, last) = repeats[i].Admit(struct (req.Duty.Kind, "slow"), time.GetUtcNow())
+
+                if write then
+                    let more = if count > 0 then $"; {count} more since {since last} not logged" else ""
+
+                    log.Warn
+                        $"{name}: member {members[i].Backend.Name} gave no answer to the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short} in {int wait.TotalMilliseconds} ms; the next member decides which VC of the HA pair gets it{more}"
+
         /// The position in `members` of the member at a share index.
         let positionOf (index: uint64) =
             let mutable j = 0
@@ -807,13 +946,15 @@ module Threshold =
             j
 
         /// Every member by name with its answer so far, for the lines that say why the group
-        /// did not sign. Members with no answer yet are pending. Called on the failure path only.
+        /// did not sign. Members with no answer yet are pending, or not asked where `asked` says so
+        /// (empty: all were asked). Called on the failure path only.
         let memberAnswers
+            (asked: bool[])
             (partials: ResizeArray<struct (uint64 * BlsSignature)>)
             (refusals: ResizeArray<struct (int * Refusal)>)
             (failures: ResizeArray<struct (int * SignFailure)>)
             =
-            let status = Array.create n "pending"
+            let status = Array.init n (fun j -> if asked.Length = 0 || asked[j] then "pending" else "not asked")
 
             for struct (index, _) in partials do
                 status[positionOf index] <- "signed"
@@ -970,81 +1111,142 @@ module Threshold =
                         return if ok then ValueSome(BlsSignature.Of sg) else ValueNone
                     }
 
+        /// Asks member i, whose answer goes to `results`. No member call is cancelled once sent, by
+        /// the group or the caller: each ends with its answer or its own timeout, so the members'
+        /// marks stay level, and whatever ends a call is the member's own answer.
+        let ask (req: SignRequest) (now: DateTimeOffset) (results: Channel<struct (int * SignOutcome)>) (i: int) =
+            let x = members[i]
+            let timeout = min x.Budget (min (req.Deadline - now) (TimeSpan.FromDays 1.0))
+
+            let run =
+                task {
+                    let! outcome =
+                        task {
+                            if timeout <= TimeSpan.Zero then
+                                return Failed SignFailure.Timeout
+                            else
+                                // The deadline is on the VC's clock; the member timer is a network
+                                // timeout, so it runs on the wall clock (also under a test clock).
+                                use own = new CancellationTokenSource(timeout)
+                                let started = Diagnostics.Stopwatch.GetTimestamp()
+                                let! entered = gates[i].Enter(req.Priority, own.Token)
+
+                                if not entered || own.IsCancellationRequested then
+                                    if entered then
+                                        gates[i].Leave()
+                                    // Dropped from the member's queue: no time left.
+                                    return Failed SignFailure.Timeout
+                                else
+                                    try
+                                        let! o =
+                                            task {
+                                                try
+                                                    return! x.Backend.Sign req own.Token
+                                                with
+                                                | :? OperationCanceledException -> return Failed SignFailure.Timeout
+                                                | e -> return Failed(Internal e.Message)
+                                            }
+
+                                        Metrics.signed
+                                            x.Backend.Name
+                                            req.Duty.Kind
+                                            o
+                                            (Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds)
+
+                                        return o
+                                    finally
+                                        gates[i].Leave()
+                        }
+
+                    noteFloor i req outcome
+                    // The reader completes the channel when the result is decided, so a
+                    // refused write is exactly an answer that came after the result.
+                    let late = not (results.Writer.TryWrite(struct (i, outcome)))
+
+                    match outcome with
+                    | Partial _
+                    | Signed _ -> ()
+                    // A floor wait is expected; not ready with no epoch (no trusted time) is a failure line.
+                    | Refused(Refusal.NotReadyUntil(ValueSome until)) -> memberFloor i req until
+                    | _ -> memberFailed i req outcome late
+                }
+
+            run |> ignore
+
+        // The members' positions by share index: the order in which they decide which VC of an HA
+        // pair gets a duty. Both VCs have the same indices, whatever order their configs list.
+        let byIndex = [| 0 .. n - 1 |] |> Array.sortBy (fun i -> members[i].Index)
+
+        let waitFor (f: FirstSigner) (i: int) (req: SignRequest) (now: DateTimeOffset) =
+            turnWait f.Wait (min members[i].Budget (req.Deadline - now))
+
         let sign (req: SignRequest) (ct: CancellationToken) : Task<SignOutcome> =
             task {
                 let results =
                     Channel.CreateBounded<struct (int * SignOutcome)>(BoundedChannelOptions(n, SingleReader = true))
-                // No member call is cancelled once sent, by the group or the caller: each ends with
-                // its answer or its own timeout. Every member records the message, so the members'
-                // marks stay level, and whatever ends a call is the member's own answer.
-                let now = time.GetUtcNow()
 
-                for i in 0 .. n - 1 do
-                    let x = members[i]
-                    let timeout = min x.Budget (min (req.Deadline - now) (TimeSpan.FromDays 1.0))
+                let mutable result = ValueNone
 
-                    let run =
-                        task {
-                            let! outcome =
-                                task {
-                                    if timeout <= TimeSpan.Zero then
-                                        return Failed SignFailure.Timeout
-                                    else
-                                        // The deadline is on the VC's clock; the member timer is a network
-                                        // timeout, so it runs on the wall clock (also under a test clock).
-                                        use own = new CancellationTokenSource(timeout)
-                                        let started = Diagnostics.Stopwatch.GetTimestamp()
-                                        let! entered = gates[i].Enter(req.Priority, own.Token)
+                // One VC of an HA pair and a duty the VCs compete for; null: ask all at once.
+                let turns: Turns | null =
+                    match first with
+                    | ValueSome f when n > 1 && isContested req.Duty ->
+                        Turns(
+                            byIndex,
+                            (fun i -> f.Out members[i].Index),
+                            (fun i -> waitFor f i req (time.GetUtcNow())),
+                            (fun i -> ask req (time.GetUtcNow()) results i),
+                            (fun i reason -> Metrics.haTurnPassed members[i].Backend.Name reason),
+                            ct
+                        )
+                    | _ -> null
 
-                                        if not entered || own.IsCancellationRequested then
-                                            if entered then
-                                                gates[i].Leave()
-                                            // Dropped from the member's queue: no time left.
-                                            return Failed SignFailure.Timeout
-                                        else
-                                            try
-                                                let! o =
-                                                    task {
-                                                        try
-                                                            return! x.Backend.Sign req own.Token
-                                                        with
-                                                        | :? OperationCanceledException ->
-                                                            return Failed SignFailure.Timeout
-                                                        | e -> return Failed(Internal e.Message)
-                                                    }
+                // Asked before each send of a turn: the pipeline checked the key's state before
+                // Sign, and a halt or a drain since then must stop the members not asked yet.
+                let maySign () =
+                    match first with
+                    | ValueSome f -> f.MaySign req
+                    | ValueNone -> true
 
-                                                Metrics.signed
-                                                    x.Backend.Name
-                                                    req.Duty.Kind
-                                                    o
-                                                    (Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds)
+                match turns with
+                | null ->
+                    let now = time.GetUtcNow()
 
-                                                return o
-                                            finally
-                                                gates[i].Leave()
-                                }
+                    for i in 0 .. n - 1 do
+                        ask req now results i
+                | turns ->
+                    // With fewer than m members able to sign this VC cannot complete the duty, and
+                    // a signature would only take it from the peer. So the request waits for the
+                    // members, as it would wait for a connection, and none is asked meanwhile.
+                    let started = Diagnostics.Stopwatch.GetTimestamp()
+                    let budget = min members[0].Budget (req.Deadline - time.GetUtcNow())
 
-                            noteFloor i req outcome
-                            // The reader completes the channel when the result is decided, so a
-                            // refused write is exactly an answer that came after the result.
-                            let late = not (results.Writer.TryWrite(struct (i, outcome)))
+                    while turns.Open < m && result.IsNone do
+                        if ct.IsCancellationRequested then
+                            result <- ValueSome(Failed SignFailure.Timeout)
+                        elif Diagnostics.Stopwatch.GetElapsedTime started >= budget then
+                            let up = turns.Open
 
-                            match outcome with
-                            | Partial _
-                            | Signed _ -> ()
-                            // A floor wait is expected; not ready with no epoch (no trusted time) is a failure line.
-                            | Refused(Refusal.NotReadyUntil(ValueSome until)) -> memberFloor i req until
-                            | _ -> memberFailed i req outcome late
-                        }
+                            log.Warn
+                                $"{name}: {up} of {n} members can sign, {m} needed: no member is asked for the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short}, so the HA peer can get it"
 
-                    run |> ignore
+                            result <- ValueSome(Failed(Unavailable $"{name}: {up} of {n} members can sign, {m} needed"))
+                        else
+                            do! Task.Delay 10
+
+                    if result.IsNone then
+                        if maySign () then turns.Next() else result <- ValueSome notActive
+
+                let asked =
+                    match turns with
+                    | null -> Array.Empty<bool>()
+                    | t -> t.Asked
 
                 let partials = ResizeArray<struct (uint64 * BlsSignature)>()
                 // With the member's position, so the log can name it.
                 let refusals = ResizeArray<struct (int * Refusal)>()
                 let failures = ResizeArray<struct (int * SignFailure)>()
                 let mutable received = 0
-                let mutable result = ValueNone
                 // Index sets combined so far, and whether one of them failed. After a failure each
                 // partial is checked against its share key before it joins a set.
                 let tried = Collections.Generic.HashSet<string>()
@@ -1099,17 +1301,126 @@ module Threshold =
                         return found
                     }
 
+                /// Ends the request before every answer is in: closed, then drained, so an answer
+                /// written before the close is counted and named, and a member still pending answers
+                /// late. Drained partials count in the tally, the line and lostOutcome; they are
+                /// never combined.
+                let closeAndDrain () =
+                    results.Writer.TryComplete() |> ignore
+                    let mutable buffered = Unchecked.defaultof<struct (int * SignOutcome)>
+
+                    while results.Reader.TryRead(&buffered) do
+                        let struct (j, o) = buffered
+
+                        match o with
+                        | Partial(_, s)
+                        | Signed s -> partials.Add(struct (members[j].Index, s))
+                        | Refused r -> refusals.Add(struct (j, cleanRefusal r))
+                        | Failed f -> failures.Add(struct (j, cleanFailure f))
+
+                /// The outcome of a duty another VC signed. Each signer signs one message, so with
+                /// more than n - m signatures here the peer cannot get m either: the duty is lost
+                /// for the pair. With fewer, the peer may have completed it.
+                let lostOutcome (why: string) =
+                    if partials.Count > n - m then Refused(SplitWithPeer why) else Refused(LostToPeer why)
+
+                /// Ends the request with `o`, or with a slashable refusal among the answers, also one
+                /// still in the channel: it halts the key.
+                let endWith (o: unit -> SignOutcome) =
+                    closeAndDrain ()
+
+                    refusals
+                    |> Seq.tryPick (fun struct (_, r) -> if r.IsSlashable then Some(Refused r) else None)
+                    |> Option.defaultWith o
+
+                /// The outcome and the log line of a group that cannot get m signatures.
+                let tooFew () : SignOutcome =
+                    closeAndDrain ()
+                    let denials, others = [ for struct (_, r) in refusals -> r ] |> List.partition isDenial
+
+                    let tally =
+                        {
+                            Signed = partials.Count
+                            Denied = denials.Length
+                            Failed =
+                                others.Length
+                                + (failures |> Seq.filter (fun struct (_, f) -> f.IsInternal) |> Seq.length)
+                            Errored = failures |> Seq.filter (fun struct (_, f) -> not f.IsInternal) |> Seq.length
+                        }
+
+                    log.Warn
+                        $"{name}: not enough signatures for the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short}, {m} needed: {tally.Describe}; {memberAnswers asked partials refusals failures}"
+
+                    // A member's slashing refusal halts; members that lost to an HA peer
+                    // (and none slashable) make the group lost too.
+                    match
+                        denials |> List.tryFind (fun r -> r.IsSlashable),
+                        denials |> List.tryFind (fun r -> r.IsLostToPeer),
+                        denials,
+                        others
+                    with
+                    | Some slashable, _, _, _ -> Refused slashable
+                    | None, Some(LostToPeer why), _, _ -> lostOutcome why
+                    | None, Some lost, _, _ -> Refused lost
+                    // Only policy refusals (a rejected client certificate, a 401
+                    // or 403, a rate limit): they can pass, as they do for a single
+                    // signer, so the group answers as a single signer would.
+                    | None, None, _ :: _, _ when
+                        denials
+                        |> List.forall (function
+                            | PolicyDenied _ -> true
+                            | _ -> false)
+                        ->
+                        Refused(
+                            PolicyDenied
+                                $"{name}: {m} of {n} signatures needed ({tally.Describe}); {(mergeRefusals denials).Describe}"
+                        )
+                    | None, None, _ :: _, _ -> Refused(Denied($"{name}: {m} of {n} signatures needed", tally))
+                    | None, None, [], _ :: _ -> Refused(mergeRefusals others)
+                    | None, None, [], [] -> Failed(mergeFailures [ for struct (_, f) in failures -> f ])
+
                 while result.IsNone && received < n do
-                    let! struct (i, outcome) =
+                    let token =
+                        match turns with
+                        | null -> ct
+                        | t -> t.Token
+
+                    let! read =
                         task {
                             try
-                                return! results.Reader.ReadAsync(ct)
+                                return! results.Reader.ReadAsync(token)
                             with :? OperationCanceledException ->
                                 return struct (-1, Failed SignFailure.Timeout)
                         }
 
+                    let mutable answer = read
+                    let struct (at, _) = read
+
+                    // The turn's time ended while the reader was busy: an answer that came in the
+                    // meantime still counts as in time.
+                    if at < 0 && not (isNull turns) && not ct.IsCancellationRequested then
+                        let mutable waiting = Unchecked.defaultof<struct (int * SignOutcome)>
+
+                        if results.Reader.TryRead(&waiting) then
+                            answer <- waiting
+
+                    let struct (i, outcome) = answer
+
                     if i < 0 then
-                        result <- ValueSome(Failed SignFailure.Timeout)
+                        match turns with
+                        | null -> result <- ValueSome(Failed SignFailure.Timeout)
+                        | _ when ct.IsCancellationRequested -> result <- ValueSome(Failed SignFailure.Timeout)
+                        | t ->
+                            // The member keeps its request and its answer still counts, but the
+                            // next member decides from now on.
+                            if t.Open + partials.Count < m then
+                                result <- ValueSome(tooFew ())
+                            elif not (maySign ()) then
+                                result <- ValueSome(endWith (fun () -> notActive))
+                            else
+                                memberSlow t.Decider req t.Wait
+                                Metrics.haTurnPassed members[t.Decider].Backend.Name "slow"
+                                t.Next()
                     else
                         received <- received + 1
                         let x = members[i]
@@ -1134,9 +1445,36 @@ module Threshold =
                                 failures.Add(struct (i, cleanFailure f))
                                 false
 
+                        let decides =
+                            match turns with
+                            | null -> false
+                            | t -> t.Decider = i
+
+                        match turns with
+                        | null -> ()
+                        | t -> t.Heard i
+
+                        match turns with
+                        | null -> ()
+                        | t when t.Decider >= 0 ->
+                            match outcome with
+                            // Any member's slashing refusal stops the group while only one VC's
+                            // message is out, and halts the key.
+                            | Refused(Slashable _ as r) -> result <- ValueSome(Refused(cleanRefusal r))
+                            // The peer has the duty: no other member is asked, so it gets theirs.
+                            | Refused(LostToPeer why) when decides ->
+                                result <- ValueSome(endWith (fun () -> lostOutcome (cleanReason why)))
+                            // This VC has the duty. Sent before the partials are combined.
+                            | _ when decides && added ->
+                                if maySign () then t.AskRest() else result <- ValueSome(endWith (fun () -> notActive))
+                            // A late answer of an earlier member counts, but decides nothing: the
+                            // peer may have moved on to the same deciding member too.
+                            | _ -> ()
+                        | _ -> ()
+
                         let keep = not added || not suspect.Value || dropIfBad partials[partials.Count - 1]
 
-                        if keep && partials.Count >= m then
+                        if result.IsNone && keep && partials.Count >= m then
                             match! tryCombine () with
                             | ValueSome sg -> result <- ValueSome(Signed sg)
                             | ValueNone -> ()
@@ -1145,79 +1483,35 @@ module Threshold =
                             results.Writer.TryComplete() |> ignore
 
                             log.Warn
-                                $"{name}: no {m} of the {partials.Count} partials for the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short} combine to the key; check the member indices; {memberAnswers partials refusals failures}"
+                                $"{name}: no {m} of the {partials.Count} partials for the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short} combine to the key; check the member indices; {memberAnswers asked partials refusals failures}"
 
                             result <-
                                 ValueSome(
                                     Failed(Internal $"no {m} of {partials.Count} partials combine to the validator key")
                                 )
                         elif result.IsNone && partials.Count + (n - received) < m then
-                            // Closed, then drained, before the line is built: an answer written before
-                            // the close is counted and named; a member still pending answers late. The
-                            // drained answers cannot bring m: they were among the members still out.
-                            results.Writer.TryComplete() |> ignore
-                            let mutable buffered = Unchecked.defaultof<struct (int * SignOutcome)>
-                            // Drained refusals join the denials below on purpose: a slashable refusal from
-                            // any member wins, also one read only here. Drained
-                            // partials count in the tally and the line; they are never combined.
-                            while results.Reader.TryRead(&buffered) do
-                                let struct (j, o) = buffered
-                                received <- received + 1
+                            // The drained answers cannot bring m: they were among the members still out.
+                            result <- ValueSome(tooFew ())
+                        elif result.IsNone && decides && not added then
+                            match turns with
+                            | null -> ()
+                            // Fewer than m signatures left to get: a member that signed now would
+                            // only take the duty from the peer.
+                            | t when t.Open + partials.Count < m -> result <- ValueSome(tooFew ())
+                            | _ when not (maySign ()) -> result <- ValueSome(endWith (fun () -> notActive))
+                            | t ->
+                                Metrics.haTurnPassed members[i].Backend.Name ((outcomeKind outcome).Replace(' ', '_'))
+                                t.Next()
 
-                                match o with
-                                | Partial(_, s)
-                                | Signed s -> partials.Add(struct (members[j].Index, s))
-                                | Refused r -> refusals.Add(struct (j, cleanRefusal r))
-                                | Failed f -> failures.Add(struct (j, cleanFailure f))
-
-                            let denials, others = [ for struct (_, r) in refusals -> r ] |> List.partition isDenial
-
-                            let tally =
-                                {
-                                    Signed = partials.Count
-                                    Denied = denials.Length
-                                    Failed =
-                                        others.Length
-                                        + (failures |> Seq.filter (fun struct (_, f) -> f.IsInternal) |> Seq.length)
-                                    Errored =
-                                        failures |> Seq.filter (fun struct (_, f) -> not f.IsInternal) |> Seq.length
-                                }
-
-                            log.Warn
-                                $"{name}: not enough signatures for the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short}, {m} needed: {tally.Describe}; {memberAnswers partials refusals failures}"
-
-                            result <-
-                                ValueSome(
-                                    // A member's slashing refusal halts; members that lost to an HA peer
-                                    // (and none slashable) make the group lost too.
-                                    match
-                                        denials |> List.tryFind (fun r -> r.IsSlashable),
-                                        denials |> List.tryFind (fun r -> r.IsLostToPeer),
-                                        denials,
-                                        others
-                                    with
-                                    | Some slashable, _, _, _ -> Refused slashable
-                                    | None, Some lost, _, _ -> Refused lost
-                                    // Only policy refusals (a rejected client certificate, a 401
-                                    // or 403, a rate limit): they can pass, as they do for a single
-                                    // signer, so the group answers as a single signer would.
-                                    | None, None, _ :: _, _ when
-                                        denials
-                                        |> List.forall (function
-                                            | PolicyDenied _ -> true
-                                            | _ -> false)
-                                        ->
-                                        Refused(
-                                            PolicyDenied
-                                                $"{name}: {m} of {n} signatures needed ({tally.Describe}); {(mergeRefusals denials).Describe}"
-                                        )
-                                    | None, None, _ :: _, _ ->
-                                        Refused(Denied($"{name}: {m} of {n} signatures needed", tally))
-                                    | None, None, [], _ :: _ -> Refused(mergeRefusals others)
-                                    | None, None, [], [] -> Failed(mergeFailures [ for struct (_, f) in failures -> f ])
-                                )
                 // Answers from now on are late.
                 results.Writer.TryComplete() |> ignore
+
+                match turns with
+                | null -> ()
+                // Combined from late partials before the deciding member answered: the members not
+                // asked yet get the message too, so the marks stay level.
+                | t when (result |> ValueOption.exists (fun r -> r.IsSigned)) && maySign () -> t.AskRest()
+                | t -> t.Stop()
 
                 return
                     match result with
@@ -1238,7 +1532,29 @@ module Threshold =
         groups.AddOrUpdate(backend, name)
         backend
 
+    /// `create` with a given cap of rate limit keys per member, for tests.
+    let createWith
+        (keysPerMember: int)
+        (name: string)
+        (m: int)
+        (members: Member list)
+        (time: TimeProvider)
+        (log: Log)
+        : Backend =
+        build keysPerMember ValueNone name m members time log
+
     /// A backend that signs with m of the members. Members answer with Partial (or Signed, read
     /// as the member's share); their share keys, from their key lists, find a bad partial.
     let create (name: string) (m: int) (members: Member list) (time: TimeProvider) (log: Log) : Backend =
-        createWith memberLineKeys name m members time log
+        build memberLineKeys ValueNone name m members time log
+
+    /// `create` for one VC of an HA pair: see FirstSigner.
+    let createFirst
+        (first: FirstSigner)
+        (name: string)
+        (m: int)
+        (members: Member list)
+        (time: TimeProvider)
+        (log: Log)
+        : Backend =
+        build memberLineKeys (ValueSome first) name m members time log

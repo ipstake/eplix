@@ -12,6 +12,24 @@ open System.Threading
 open System.Threading.Tasks
 open Eplix.Slashing
 
+/// Whether a key's state lets it sign a duty now.
+module KeyRules =
+    /// Whether the key may sign this duty in its current state. Slashable kinds need an active
+    /// key. Other kinds also run for a halted key. An exit runs for any key not being removed.
+    let allowedIn (state: KeyState) (duty: Duty) =
+        match state, duty with
+        | KeyState.Active, _ -> true
+        | KeyState.Halted _, d -> not d.IsSlashable
+        | (KeyState.Draining | KeyState.Removed | KeyState.Slashed _), _ -> false
+        | _, Duty.VoluntaryExit _ -> true
+        | _ -> false
+
+    /// allowedIn for the request's key as the registry has it now; false for a key it lacks.
+    let allowed (registry: KeyRegistry) (r: SignRequest) =
+        match registry.TryGet r.Key with
+        | ValueNone -> false
+        | ValueSome k -> allowedIn k.State r.Duty
+
 /// Without `slotMarks` (tests and tools without a data dir), PTC votes and envelopes go to the
 /// backend unchecked, with no slot mark.
 type Pipeline(db: SlashingDb, registry: KeyRegistry, time: TimeProvider, log: Log, ?slotMarks: SlotMarks) =
@@ -55,20 +73,8 @@ type Pipeline(db: SlashingDb, registry: KeyRegistry, time: TimeProvider, log: Lo
     /// Whether the request goes through the slot marks.
     let marked (r: SignRequest) = slotMarks.IsSome && (slotMarkRequest r).IsSome
 
-    /// Whether the key may sign this duty in its current state. Slashable kinds need an active
-    /// key. Other kinds also run for a halted key. An exit runs for any key not being removed.
-    let allowedIn (state: KeyState) (duty: Duty) =
-        match state, duty with
-        | KeyState.Active, _ -> true
-        | KeyState.Halted _, d -> not d.IsSlashable
-        | (KeyState.Draining | KeyState.Removed | KeyState.Slashed _), _ -> false
-        | _, Duty.VoluntaryExit _ -> true
-        | _ -> false
-
-    let allowed (r: SignRequest) =
-        match registry.TryGet r.Key with
-        | ValueNone -> false
-        | ValueSome k -> allowedIn k.State r.Duty
+    let allowedIn = KeyRules.allowedIn
+    let allowed (r: SignRequest) = KeyRules.allowed registry r
 
     /// The span of one signing request, made only when the tracing module listens to the
     /// per-request source: the key's hex and the tags cost nothing otherwise.
@@ -152,6 +158,9 @@ type Pipeline(db: SlashingDb, registry: KeyRegistry, time: TimeProvider, log: Lo
 
                                     log.Info
                                         $"key {r.Key.Short}: lost the {Metrics.dutyLabel r.Duty.Kind} to an HA peer ({why}); the key keeps signing"
+                                | Refused(SplitWithPeer why) ->
+                                    log.Warn
+                                        $"key {r.Key.Short}: the {Metrics.dutyLabel r.Duty.Kind} is lost for both VCs of the HA pair, the signers split between them ({why}); the key keeps signing"
                                 | Refused(Denied _ as refusal) ->
                                     // A refusal without a reason (Dirk's DENIED) skips the duty and keeps the
                                     // key, as in Vouch: a missing permission must not stop a key.

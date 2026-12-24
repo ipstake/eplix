@@ -310,7 +310,7 @@ type DutyScheduler
 
         while not found && i < outcomes.Length do
             match outcomes[i] with
-            | Refused(LostToPeer _) -> found <- true
+            | Refused(LostToPeer _ | SplitWithPeer _) -> found <- true
             | _ -> i <- i + 1
 
         found
@@ -323,7 +323,7 @@ type DutyScheduler
 
         for i in 0 .. outcomes.Length - 1 do
             match outcomes[i] with
-            | Refused(LostToPeer _) -> lost.UnionWith(groupsOf i)
+            | Refused(LostToPeer _ | SplitWithPeer _) -> lost.UnionWith(groupsOf i)
             | Signed _
             | Partial _ -> through.UnionWith(groupsOf i)
             | _ -> ()

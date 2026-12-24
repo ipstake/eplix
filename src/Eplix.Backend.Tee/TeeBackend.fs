@@ -682,6 +682,14 @@ type RunnerEndpoint(api: RunnerApi, log: Log) =
             | _ when up < size -> Degraded $"{api.Name}: {up} of {size} connections up"
             | _ -> Up
 
+    /// Known to be unable to sign now: no connection up, or HEALTH says it refuses or is gone.
+    /// A pending runner is not out: its first request waits for HEALTH.
+    member _.CannotSign =
+        match signState with
+        | RunnerSignState.Gone _
+        | RunnerSignState.Refusing _ -> true
+        | _ -> fst (api.Up()) = 0
+
     /// Signs one request with the key the runner holds for `req.Key`.
     member _.SignRaw (req: SignRequest) (ct: CancellationToken) : Task<Result<BlsSignature, SignOutcome>> =
         task {

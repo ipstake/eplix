@@ -577,6 +577,7 @@ let private teeSettings (cfg: TeeModule.RunnerConfig) (rotateWithin: TimeSpan) :
         ReloadInterval = TimeSpan.Zero
         RotateWithin = rotateWithin
         HaPeer = false
+        HaFirstWait = TimeSpan.FromMilliseconds 500.0
         Network = Attest.NetworkKind.Testnet
     }
 
