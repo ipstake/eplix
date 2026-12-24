@@ -27,7 +27,8 @@
 /// module holds a key without a section, and refuses keymanager imports.
 /// With ha_peer a group asks one member first for the duties of those codes, in the order of the
 /// share indices; the VC it signs for asks the others. ha_first_wait_ms: how long that member has
-/// before the next one decides (see FirstSigner).
+/// to answer, from the moment the request goes out, before the next one decides. The request has as
+/// long to get a free connection first (see FirstSigner).
 /// A key a runner lists with its own key as the share is a whole key and signs through that
 /// runner alone. A key it lists with another share key is a share of a threshold key; the
 /// group the runner is a member of signs it, m of n, combined in Eplix. Only the keys named in
@@ -566,6 +567,7 @@ type TeeSet(runners: (RunnerConfig * RunnerApi) list, settings: Settings, time: 
                             Wait = settings.HaFirstWait
                             Out = fun index -> byIndex[index].CannotSign
                             MaySign = fun req -> maySign req
+                            Sign = fun index sent req ct -> byIndex[index].SignShare PoolClass.First sent index req ct
                         }
 
                     g, Threshold.createFirst first groupName g.Threshold members time log
@@ -792,7 +794,7 @@ let haOrderLine (s: Settings) (g: GroupConfig) : string =
 
     let wait = Threshold.turnWait s.HaFirstWait s.Timeout
 
-    $"""tee: ha_peer on, group {g.Threshold} of {g.Members.Length}: for attestations, blocks, PTC votes and payload envelopes the runners decide one at a time which VC signs, in the order {String.Join(", ", order)}; the next one after {wait.TotalMilliseconds} ms without an answer. On the peer each share must be on the same runner"""
+    $"""tee: ha_peer on, group {g.Threshold} of {g.Members.Length}: for attestations, blocks, PTC votes and payload envelopes the runners decide one at a time which VC signs, in the order {String.Join(", ", order)}; the next one after {wait.TotalMilliseconds} ms without a free connection, or {wait.TotalMilliseconds} ms after the request went out without an answer. On the peer each share must be on the same runner"""
 
 /// One pool per runner, dialing at once.
 let connect

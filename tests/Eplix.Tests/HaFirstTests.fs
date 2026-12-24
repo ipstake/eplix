@@ -93,6 +93,8 @@ type private Setup =
         OnLine: string -> unit
         Budget: TimeSpan
         Link: uint64 -> Link
+        /// Ends when the request to a runner goes out: the wait for a free connection.
+        Queue: uint64 -> Task
         /// The members in the order of this VC's config.
         Order: Runner list -> Runner list
     }
@@ -105,6 +107,7 @@ let private plain =
         OnLine = ignore
         Budget = TimeSpan.FromSeconds 60.0
         Link = fun _ -> direct
+        Queue = fun _ -> Task.CompletedTask
         Order = id
     }
 
@@ -154,6 +157,14 @@ let private vcNamed (prefix: string) (key: PubKey) (m: int) (runners: Runner lis
                     Wait = wait
                     Out = s.Out
                     MaySign = fun _ -> s.MaySign()
+                    Sign =
+                        fun index sent req ct ->
+                            task {
+                                do! s.Queue index
+                                sent ()
+                                let x = members |> List.find (fun x -> x.Index = index)
+                                return! x.Backend.Sign req ct
+                            }
                 }
                 "pair"
                 m
@@ -1602,4 +1613,316 @@ let tests =
                 Expect.stringContains line "b (share 1), a (share 2), c (share 3), d (share 4)" "by share index"
                 Expect.stringContains line "1000 ms" "half of timeout_ms, not the 3000 ms configured"
             }
+
+            for name, duty in [ "attestation", vote; "block", blockOf; "PTC vote", ptc ] do
+                testT $"a {name} lost to the peer is no warning; a refusal and a failure are" (fun () ->
+                    task {
+                        for answer, warns in
+                            [
+                                lostText, false
+                                Refused(PolicyDenied "forbidden"), true
+                                Failed(Transport "refused"), true
+                            ] do
+                            let key, rs = runners 8801 3 4
+
+                            let v =
+                                vc
+                                    key
+                                    3
+                                    rs
+                                    { plain with
+                                        Link = fun i -> if i = 1UL then answers answer else direct
+                                    }
+
+                            let! _ = signDeadline v (far key (duty 1))
+                            do! Task.Delay 30
+                            let text = String.Join('\n', v.Lines)
+                            Expect.equal (v.Lines |> Seq.exists (fun l -> l.StartsWith "WARN")) warns text
+
+                            if not warns then
+                                Expect.stringContains text "lost to an HA peer" "still in the debug log"
+                    })
+
+            testT "a duty that ends with no answer at all is a warning with a reason" (fun () ->
+                task {
+                    let key, rs = runners 8803 3 4
+                    let asked = ref false
+
+                    let v =
+                        vc
+                            key
+                            3
+                            rs
+                            { plain with
+                                Wait = ValueSome(TimeSpan.FromMilliseconds 100.0)
+                                Out = fun i -> asked.Value && i > 1UL
+                                Link =
+                                    fun _ req ct ->
+                                        asked.Value <- true
+                                        silent req ct
+                            }
+
+                    let! o = signDeadline v (far key (vote 1))
+                    let text = String.Join('\n', v.Lines)
+                    Expect.equal (List.ofSeq v.Asked) [ 1UL ] "only the first runner was asked"
+
+                    Expect.isTrue
+                        (v.Lines |> Seq.exists (fun l -> l.StartsWith "WARN" && l.Contains "not enough signatures"))
+                        text
+
+                    match o with
+                    | Failed(Unavailable why) -> Expect.stringContains why "3 needed" "the reason"
+                    | o -> failtest $"{o}"
+                })
+
+            testT "late losses of slow members end the duty without a warning about them" (fun () ->
+                task {
+                    let key, rs = runners 8802 2 3
+                    let late = TaskCompletionSource()
+
+                    let v =
+                        vc
+                            key
+                            2
+                            rs
+                            { plain with
+                                Wait = ValueSome(TimeSpan.FromMilliseconds 100.0)
+                                Link =
+                                    fun i _ _ ->
+                                        task {
+                                            if i < 3UL then
+                                                do! late.Task
+                                                return ValueSome lostText
+                                            else
+                                                do! Task.Delay 5000
+                                                return ValueNone
+                                        }
+                            }
+
+                    let t = signDeadline v (far key (vote 1))
+                    do! eventually "r3 decides" (fun () -> v.Asked.Count = 3)
+                    late.SetResult()
+                    let! o = t
+                    Expect.isTrue (isLost o) o.Describe
+
+                    Expect.isFalse
+                        (v.Lines |> Seq.exists (fun l -> l.StartsWith "WARN" && not (l.Contains "gave no answer")))
+                        (String.Join('\n', v.Lines))
+                })
+
+            testT "tee module: the wait for a free connection is not part of the runner's time" (fun () ->
+                task {
+                    let change (s: TeeModule.Settings) =
+                        { s with
+                            HaPeer = true
+                            HaFirstWait = TimeSpan.FromMilliseconds 1000.0
+                            Timeout = TimeSpan.FromSeconds 60.0
+                        }
+
+                    let set, rs, keys, _ = Eplix.Tests.TeeTests.teeSetWith change Log.none
+                    let! found, _ = set.Discover CancellationToken.None
+
+                    for x in set.Endpoints do
+                        do! x.PollHealth CancellationToken.None
+
+                    let key = pk (fst keys.Head)
+                    let req = far key (vote 1)
+
+                    for r in rs do
+                        r.Expect req
+
+                    // 700 ms for a connection and 700 ms for the answer.
+                    rs[0].DropConnections()
+                    rs[0].AnswerAfter <- TimeSpan.FromMilliseconds 700.0
+                    let group = (Map.ofList found)[key]
+                    let t = group.Sign req CancellationToken.None
+                    do! Task.Delay 700
+                    rs[0].FreeConnection()
+                    do! Task.Delay 500
+                    Expect.equal [ for r in rs -> r.SignCalls ] [ 1; 0; 0 ] "r1 still decides"
+                    let! o = t.WaitAsync(TimeSpan.FromSeconds 10.0)
+                    Expect.isTrue o.IsSigned o.Describe
+                    Expect.equal rs[0].SignClasses [ PoolClass.First ] "before the pool's other requests"
+                    let sync = far key (Duty.RandaoReveal 1UL)
+
+                    for r in rs do
+                        r.Expect sync
+
+                    let! _ = group.Sign sync CancellationToken.None
+                    Expect.equal rs[0].SignClasses.Tail [ PoolClass.High ] "a duty without turns is not"
+                })
+
+            testT "one VC's queue to the first runner is long: both VCs still start at that runner" (fun () ->
+                task {
+                    // B needs 1,400 ms in all, more than the wait, and the runner itself 700 ms.
+                    let key, rs = runners 8901 3 4
+
+                    let slow =
+                        { plain with
+                            Wait = ValueSome(TimeSpan.FromMilliseconds 1000.0)
+                            Queue = fun i -> if i = 1UL then Task.Delay 700 else Task.CompletedTask
+                            Link = fun i -> if i = 1UL then after (Task.Delay 700) else direct
+                        }
+
+                    let a, b = vc key 3 rs plain, vc key 3 rs slow
+                    let ra, rb = far key (vote 1), far key (vote 2)
+                    let tb = signDeadline b rb
+                    let! oa = signDeadline a ra
+                    let! ob = tb
+                    safe key [ ra; rb ] [ oa; ob ]
+                    Expect.isTrue (verifies key ra oa) $"A completes: {oa.Describe}"
+                    Expect.isTrue (isLost ob) $"B lost it: {ob.Describe}"
+                    Expect.equal (List.ofSeq b.Asked) [ 1UL ] "B asked r1 only"
+                })
+
+            testT
+                "a request that never gets a connection passes the turn on after the wait, and counts as busy"
+                (fun () ->
+                    task {
+                        use collector = new Eplix.Metrics.Prometheus.Collector([ Metrics.MeterName ])
+                        let key, rs = runners 8902 3 4
+
+                        let count (i: int) (reason: string) =
+                            Eplix.Tests.MetricsTests.seriesValue
+                                (collector.Render [])
+                                $"""eplix_ha_turns_passed_total{{reason="{reason}",signer="queue r{i}"}}"""
+                            |> Option.defaultValue 0.0
+
+                        let v =
+                            vcNamed
+                                "queue"
+                                key
+                                3
+                                rs
+                                { plain with
+                                    Wait = ValueSome(TimeSpan.FromMilliseconds 300.0)
+                                    Queue = fun i -> if i = 1UL then Task.Delay 60_000 else Task.CompletedTask
+                                }
+
+                        let req = far key (vote 1)
+                        let sw = Diagnostics.Stopwatch.StartNew()
+                        let! o = signDeadline v req
+                        Expect.isTrue (verifies key req o) o.Describe
+                        Expect.isGreaterThan sw.Elapsed (TimeSpan.FromMilliseconds 290.0) "not before the wait"
+                        Expect.isLessThan sw.Elapsed (TimeSpan.FromSeconds 5.0) "the member's 60 s do not count"
+                        Expect.equal (List.ofSeq v.Asked |> List.sort) [ 2UL; 3UL; 4UL ] "r1 did not get it yet"
+                        Expect.equal (count 1 "busy") 1.0 "busy"
+                        Expect.equal (count 1 "slow") 0.0 "not slow"
+
+                        Expect.isTrue
+                            (v.Lines
+                             |> Seq.exists (fun l ->
+                                 l.StartsWith "WARN" && l.Contains "did not go out to member queue r1"))
+                            (String.Join('\n', v.Lines))
+                    })
+
+            testT "a silent runner passes the turn on after the wait from the send" (fun () ->
+                task {
+                    let key, rs = runners 8903 3 4
+
+                    let v =
+                        vc
+                            key
+                            3
+                            rs
+                            { plain with
+                                Wait = ValueSome(TimeSpan.FromMilliseconds 1000.0)
+                                Queue = fun i -> if i = 1UL then Task.Delay 500 else Task.CompletedTask
+                                Link = fun i -> if i = 1UL then silent else direct
+                            }
+
+                    let req = far key (vote 1)
+                    let sw = Diagnostics.Stopwatch.StartNew()
+                    let! o = signDeadline v req
+                    Expect.isTrue (verifies key req o) o.Describe
+                    Expect.isGreaterThan sw.Elapsed (TimeSpan.FromMilliseconds 1400.0) "500 ms and the wait"
+                    Expect.isLessThan sw.Elapsed (TimeSpan.FromMilliseconds 1950.0) "less than twice the wait"
+                    Expect.isTrue (v.Lines |> Seq.exists (fun l -> l.Contains "r1 gave no answer")) "slow, not busy"
+                })
+
+            testT "both limits of a turn leave the next member a quarter of the time at least" (fun () ->
+                task {
+                    // Budget 4 s: 2 s to go out, used up to 1.8 s, then half of the 2.2 s left.
+                    let key, rs = runners 8904 3 4
+
+                    let v =
+                        vc
+                            key
+                            3
+                            rs
+                            { plain with
+                                Budget = TimeSpan.FromSeconds 4.0
+                                Queue = fun i -> if i = 1UL then Task.Delay 1800 else Task.CompletedTask
+                                Link = fun i -> if i = 1UL then silent else direct
+                            }
+
+                    let req = far key (vote 1)
+                    let sw = Diagnostics.Stopwatch.StartNew()
+                    let! o = signDeadline v req
+                    Expect.isTrue (verifies key req o) o.Describe
+                    Expect.isGreaterThan sw.Elapsed (TimeSpan.FromSeconds 2.8) "1.8 s and 1.1 s"
+                    Expect.isLessThan sw.Elapsed (TimeSpan.FromSeconds 3.4) "not 1.8 s and 2 s"
+                })
+
+            testT "a request that goes out after its turn does not lengthen the next member's turn" (fun () ->
+                task {
+                    let key, rs = runners 8905 3 4
+                    let free = TaskCompletionSource()
+
+                    let v =
+                        vc
+                            key
+                            3
+                            rs
+                            { plain with
+                                Wait = ValueSome(TimeSpan.FromMilliseconds 600.0)
+                                Queue =
+                                    fun i ->
+                                        if i = 1UL then free.Task
+                                        elif i = 2UL then Task.Delay 60_000
+                                        else Task.CompletedTask
+                                Link = fun i -> if i = 1UL then silent else direct
+                            }
+
+                    let req = far key (vote 1)
+                    let t = signDeadline v req
+                    do! eventually "r2's turn" (fun () -> v.Lines |> Seq.exists (fun l -> l.Contains "member tee r1"))
+                    free.SetResult()
+                    // r2's request never goes out, so r3 decides and too few members are left.
+                    do! eventually "r3's turn" (fun () -> v.Lines |> Seq.exists (fun l -> l.Contains "member tee r2"))
+
+                    for i in 1..2 do
+                        Expect.isTrue
+                            (v.Lines |> Seq.exists (fun l -> l.Contains $"did not go out to member tee r{i} in 600 ms"))
+                            (String.Join('\n', v.Lines))
+
+                    do! eventually "r1, r3 and r4 have it" (fun () -> v.Asked.Count = 3)
+                    ignore t
+                })
+
+            testT "a late answer counts also when its request went out after the turn" (fun () ->
+                task {
+                    let key, rs = runners 8906 3 4
+                    let free = TaskCompletionSource()
+
+                    let v =
+                        vc
+                            key
+                            3
+                            rs
+                            { plain with
+                                Wait = ValueSome(TimeSpan.FromMilliseconds 200.0)
+                                Queue = fun i -> if i = 1UL then free.Task else Task.CompletedTask
+                                Link = fun i -> if i = 4UL then answers (Failed(Transport "down")) else direct
+                            }
+
+                    let req = far key (vote 1)
+                    let t = signDeadline v req
+                    do! eventually "r2, r3 and r4 have it" (fun () -> v.Asked.Count = 3)
+                    do! Task.Delay 30
+                    Expect.isFalse t.IsCompleted "two signatures"
+                    free.SetResult()
+                    let! o = t
+                    Expect.isTrue (verifies key req o) $"r1's makes three: {o.Describe}"
+                })
         ]

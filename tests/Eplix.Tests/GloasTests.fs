@@ -1649,6 +1649,9 @@ let private sameRequestsAsV011 (name: string) (added: string list) (h: Harness) 
     Expect.isEmpty (recorded |> without actual) "no request dropped"
     Expect.isTrue (actual |> List.exists (fun x -> x.Contains "/eth/v3/validator/blocks/")) "proposed"
 
+/// Without head events the scheduler asks once more for the dependent root of each epoch's duties.
+let private rootChecks = [ for epoch in 0..2 -> $"POST /eth/v1/validator/duties/attester/{epoch}" ]
+
 /// Two epochs with proposals at slots 4 and 10, then the request log against the recorded one.
 let private preGloasRun (h: Harness) (name: string) =
     task {
@@ -1660,7 +1663,7 @@ let private preGloasRun (h: Harness) (name: string) =
         do! Task.Delay 300
         do! r.Stop()
         Expect.equal h.Node.Published.Count 2 "both blocks"
-        sameRequestsAsV011 name [] h
+        sameRequestsAsV011 name rootChecks h
         let log = requestLog h
 
         Expect.isFalse
@@ -1980,7 +1983,193 @@ let preferencesRetryTests =
 
                     sameRequestsAsV011
                         "gloas-proposal-in-fork-epoch.txt"
-                        [ "GET /eth/v2/validator/duties/proposer/2" ]
+                        ("GET /eth/v2/validator/duties/proposer/2" :: rootChecks)
                         h
                 })
+        ]
+
+/// The duty counters since it was made, as "completed <duty>" and "missed <duty> <reason>".
+type private DutyCounts() =
+    let counts = Collections.Concurrent.ConcurrentDictionary<string, int64>()
+    let listener = new Diagnostics.Metrics.MeterListener()
+
+    do
+        listener.InstrumentPublished <-
+            fun i l ->
+                if i.Meter.Name = Metrics.MeterName && i.Name.StartsWith "eplix_duties_" then
+                    l.EnableMeasurementEvents i
+
+        listener.SetMeasurementEventCallback<int64>(fun i v tags _ ->
+            let mutable duty, reason = "", ""
+
+            for t in tags do
+                if t.Key = "duty" then
+                    duty <- string t.Value
+                elif t.Key = "reason" then
+                    reason <- " " + string t.Value
+
+            let what = i.Name.Substring("eplix_duties_".Length)
+            counts.AddOrUpdate($"{what} {duty}{reason}", v, (fun _ x -> x + v)) |> ignore)
+
+        listener.Start()
+
+    /// The counts of one duty, sorted by name.
+    member _.Of(duty: string) =
+        [
+            for KeyValue(k, v) in counts |> Seq.sortBy _.Key do
+                if (k.Split ' ')[1] = duty then
+                    k, v
+        ]
+
+    interface IDisposable with
+        member _.Dispose() = listener.Dispose()
+
+/// `start` with a backend whose answer for a request `f` gives, if any, replaces the signature.
+let private startAnswering (f: SignRequest -> SignOutcome option) (h: Harness) =
+    startWrapped
+        (fun inner ->
+            { inner with
+                Sign =
+                    fun r ct ->
+                        match f r with
+                        | Some o -> Task.FromResult o
+                        | None -> inner.Sign r ct
+            })
+        (ValueSome feeHex)
+        h
+        Settings.Default
+        None
+        false
+
+[<Tests>]
+let haDutyTests =
+    testSequenced
+    <| testList
+        "gloas duty counts and lines"
+        [
+            testT "PTC votes that are not signed count as missed by reason; a lost one is no warning" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    addValidators h
+                    h.Node.PtcSlots[9UL] <- [| 1UL .. 6UL |]
+                    use counts = new DutyCounts()
+
+                    let answer (r: SignRequest) =
+                        match r.Duty with
+                        | Duty.PayloadAttestation _ ->
+                            if r.Key = pubkeyOf 1 || r.Key = pubkeyOf 2 then
+                                Some(Refused(LostToPeer "r1: SC_ERR_EQUIVOCATION"))
+                            elif r.Key = pubkeyOf 3 then
+                                Some(Refused(SplitWithPeer "r1"))
+                            elif r.Key = pubkeyOf 4 then
+                                Some(Failed SignFailure.Timeout)
+                            elif r.Key = pubkeyOf 5 then
+                                Some(Refused(PolicyDenied "forbidden"))
+                            else
+                                None
+                        | _ -> None
+
+                    let r = startAnswering answer h
+                    do! h.RunSlots(0UL, 9UL)
+                    advanceTo h (h.Clock.SlotStart 9UL + h.Spec.Bps 7100UL)
+
+                    do!
+                        waitForLog r.Lines "the PTC vote of key 6" (fun () ->
+                            r.Lines |> Seq.exists (fun l -> l.Contains "slot 9: 1 PTC votes"))
+
+                    do! r.Stop()
+
+                    Expect.equal
+                        (counts.Of "payload_attestation")
+                        [
+                            "completed payload_attestation", 1L
+                            "missed payload_attestation lost_to_peer", 2L
+                            "missed payload_attestation refused", 1L
+                            "missed payload_attestation signer_error", 1L
+                            "missed payload_attestation split_with_peer", 1L
+                        ]
+                        "one count per vote, by reason"
+
+                    let warned (i: int) =
+                        r.Lines
+                        |> Seq.exists (fun l -> l.StartsWith "WARN" && l.Contains $"PTC vote of {(pubkeyOf i).Short}")
+
+                    Expect.equal
+                        [ for i in 1..5 -> warned i ]
+                        [ false; false; true; true; true ]
+                        "a warning for each vote except the lost ones"
+                })
+
+            testT "a published block counts as completed once, before and after the fork" (fun () ->
+                task {
+                    let h = gloasHarness 1UL
+                    addValidators h
+                    h.Node.Proposals[4UL] <- 5UL
+                    h.Node.Proposals[10UL] <- 3UL
+                    use counts = new DutyCounts()
+                    let r = start h Settings.Default None false
+                    do! runProposals h r 10UL (fun () -> h.Node.Published.Count)
+
+                    do!
+                        waitForLog r.Lines "the envelope of slot 10" (fun () ->
+                            r.Lines |> Seq.exists (fun l -> l.Contains "payload envelope published"))
+
+                    do! r.Stop()
+                    Expect.equal (counts.Of "block") [ "completed block", 2L ] "one per block"
+                })
+
+            testT "a block or envelope the node refuses is missed, not completed" (fun () ->
+                task {
+                    for envelope in [ false; true ] do
+                        let h = gloasHarness 1UL
+                        addValidators h
+                        h.Node.Proposals[10UL] <- 3UL
+
+                        if envelope then
+                            h.Node.EnvelopeStatus <- Net.HttpStatusCode.BadRequest
+                        else
+                            h.Node.PublishStatus <- Net.HttpStatusCode.BadRequest
+
+                        use counts = new DutyCounts()
+                        let r = start h Settings.Default None false
+                        let! _ = proposalFails h r 10UL 10UL
+                        do! r.Stop()
+                        Expect.equal (counts.Of "block") [ "missed block submit", 1L ] $"envelope {envelope}"
+                })
+
+            for slot, fork in [ 4UL, "before the fork"; 10UL, "Gloas" ] do
+                testT $"a block lost to the peer is no error, any other failure is ({fork})" (fun () ->
+                    task {
+                        for refusal, reason, isError in
+                            [
+                                LostToPeer "r1: SC_ERR_SLASH_BLOCK", "lost_to_peer", false
+                                SplitWithPeer "r1", "split_with_peer", true
+                                PolicyDenied "forbidden", "refused", true
+                            ] do
+                            let h = gloasHarness 1UL
+                            addValidators h
+                            h.Node.Proposals[slot] <- 3UL
+                            use counts = new DutyCounts()
+
+                            let r =
+                                h
+                                |> startAnswering (fun r ->
+                                    match r.Duty with
+                                    | Duty.Block _ -> Some(Refused refusal)
+                                    | _ -> None)
+
+                            do! h.RunSlots(0UL, slot)
+
+                            do!
+                                waitForLog r.Lines "the missed block" (fun () ->
+                                    not (List.isEmpty (counts.Of "block")))
+
+                            do! r.Stop()
+                            Expect.equal (counts.Of "block") [ $"missed block {reason}", 1L ] "counted by reason"
+
+                            Expect.equal
+                                (r.Lines |> Seq.exists (fun l -> l.StartsWith "ERROR"))
+                                isError
+                                $"{reason}: {String.Join('\n', r.Lines)}"
+                    })
         ]

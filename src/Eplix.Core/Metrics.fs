@@ -285,8 +285,9 @@ module Metrics =
     let lostToPeer (kind: DutyKind) = haPeerLost.Add(1L, tag "duty" (dutyLabel kind))
 
     /// Turns a deciding member of an HA pair's group did not use, so the next member decided, by
-    /// signer and reason: out (known to be unable to sign), slow (no answer within the wait), or
-    /// the kind of its refusal or failure (Threshold.outcomeKind with underscores).
+    /// signer and reason: out (known to be unable to sign), slow (no answer within the wait),
+    /// busy (no free connection within the wait), or the kind of its refusal or failure
+    /// (Threshold.outcomeKind with underscores).
     let haTurnsPassed =
         meter.CreateCounter<int64>(
             "eplix_ha_turns_passed",

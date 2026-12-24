@@ -291,7 +291,8 @@ type Reply =
 type RunnerApi =
     {
         Name: string
-        Call: PoolClass -> Wire.MsgType -> byte[] -> CancellationToken -> Task<Reply>
+        /// One request. The function runs when the request goes out on a connection, once per send.
+        Call: PoolClass -> (unit -> unit) -> Wire.MsgType -> byte[] -> CancellationToken -> Task<Reply>
         /// Connections up, of the pool size.
         Up: unit -> int * int
         LastError: unit -> string
@@ -314,7 +315,7 @@ module RunnerApi =
     let ofPool (pool: ConnectionPool<RunnerConnection>) : RunnerApi =
         let mutable sendGate: Wire.MsgType -> bool = fun _ -> false
 
-        let once (cls: PoolClass) (t: Wire.MsgType) (payload: byte[]) (ct: CancellationToken) =
+        let once (cls: PoolClass) (sent: unit -> unit) (t: Wire.MsgType) (payload: byte[]) (ct: CancellationToken) =
             task {
                 match! pool.Take(cls, ct) with
                 | Error _ when ct.IsCancellationRequested -> return Reply.Failure SignFailure.Timeout, false
@@ -325,6 +326,7 @@ module RunnerApi =
                             if sendGate t then
                                 return Reply.Held, false
                             else
+                                sent ()
                                 let! f = c.Send(t, payload, ct)
 
                                 match Wire.decodeResponse f.Payload with
@@ -341,12 +343,12 @@ module RunnerApi =
         {
             Name = pool.Name
             Call =
-                fun cls t payload ct ->
+                fun cls sent t payload ct ->
                     task {
-                        let! first, retry = once cls t payload ct
+                        let! first, retry = once cls sent t payload ct
 
                         if retry && not ct.IsCancellationRequested then
-                            let! again, _ = once cls t payload ct
+                            let! again, _ = once cls sent t payload ct
                             return again
                         else
                             return first
@@ -399,7 +401,7 @@ type RunnerEndpoint(api: RunnerApi, log: Log) =
 
     let health (ct: CancellationToken) : Task<Result<Wire.RunnerHealth, string>> =
         task {
-            match! api.Call PoolClass.Low Wire.MsgType.Health [||] ct with
+            match! api.Call PoolClass.Low ignore Wire.MsgType.Health [||] ct with
             | Reply.Body b ->
                 try
                     return Ok(Wire.decodeHealth b)
@@ -564,9 +566,9 @@ type RunnerEndpoint(api: RunnerApi, log: Log) =
 
     /// SIGN through the pool. A request the send gate held back waits for HEALTH (firstHealth)
     /// and goes once more if the state then allows it.
-    let callSign (cls: PoolClass) (payload: byte[]) (ct: CancellationToken) : Task<Reply> =
+    let callSign (cls: PoolClass) (sent: unit -> unit) (payload: byte[]) (ct: CancellationToken) : Task<Reply> =
         task {
-            match! api.Call cls Wire.MsgType.Sign payload ct with
+            match! api.Call cls sent Wire.MsgType.Sign payload ct with
             | Reply.Held ->
                 do! firstHealth ct
 
@@ -574,7 +576,7 @@ type RunnerEndpoint(api: RunnerApi, log: Log) =
                 | ValueSome(Failed f) -> return Reply.Failure f
                 | ValueSome _ -> return Reply.Failure(Unavailable $"{api.Name}: held back by its HEALTH state")
                 | ValueNone ->
-                    match! api.Call cls Wire.MsgType.Sign payload ct with
+                    match! api.Call cls sent Wire.MsgType.Sign payload ct with
                     | Reply.Held -> return Reply.Failure(Unavailable $"{api.Name}: held back by its HEALTH state")
                     | r -> return r
             | r -> return r
@@ -623,7 +625,7 @@ type RunnerEndpoint(api: RunnerApi, log: Log) =
     /// Reads the key list again (PUBLIC_KEYS). On failure the old list stays.
     member _.Refresh(ct: CancellationToken) : Task<Result<int, SignFailure>> =
         task {
-            match! api.Call PoolClass.High Wire.MsgType.PublicKeys [||] ct with
+            match! api.Call PoolClass.High ignore Wire.MsgType.PublicKeys [||] ct with
             | Reply.Body b ->
                 try
                     let keys = Wire.decodeKeys b
@@ -691,7 +693,16 @@ type RunnerEndpoint(api: RunnerApi, log: Log) =
         | _ -> fst (api.Up()) = 0
 
     /// Signs one request with the key the runner holds for `req.Key`.
-    member _.SignRaw (req: SignRequest) (ct: CancellationToken) : Task<Result<BlsSignature, SignOutcome>> =
+    member this.SignRaw (req: SignRequest) (ct: CancellationToken) : Task<Result<BlsSignature, SignOutcome>> =
+        this.SignIn (Mapping.classOf req) ignore req ct
+
+    /// SignRaw in a pool class of the caller's choice; `sent` runs when the request goes out.
+    member private _.SignIn
+        (cls: PoolClass)
+        (sent: unit -> unit)
+        (req: SignRequest)
+        (ct: CancellationToken)
+        : Task<Result<BlsSignature, SignOutcome>> =
         task {
             // A message that does not fit its kind's layout (a bug on the VC side) is refused
             // here, as the runner would refuse it.
@@ -712,7 +723,7 @@ type RunnerEndpoint(api: RunnerApi, log: Log) =
                 log.Error $"{api.Name}: cannot encode the {Metrics.dutyLabel req.Duty.Kind} for {req.Key.Short}: {m}"
                 return Error(Refused(BadRequest $"{api.Name}: {m}"))
             | Ok payload ->
-                match! callSign (Mapping.classOf req) payload ct with
+                match! callSign cls sent payload ct with
                 | Reply.Held -> return Error(Failed(Unavailable $"{api.Name}: held back by its HEALTH state"))
                 | Reply.Body b ->
                     try
@@ -853,17 +864,26 @@ type RunnerEndpoint(api: RunnerApi, log: Log) =
                                     }
                         ]
             Health = fun _ -> Task.FromResult this.Health
-            Sign =
-                fun req ct ->
-                    task {
-                        match this.TryGet req.Key with
-                        | ValueSome k when k.SharePubKey <> k.PubKey ->
-                            match! this.SignRaw req ct with
-                            | Ok s -> return Partial(index, s)
-                            | Error o -> return o
-                        | _ -> return Refused UnknownKey
-                    }
+            Sign = fun req ct -> this.SignShare (Mapping.classOf req) ignore index req ct
             Dispose = fun () -> ValueTask.CompletedTask
+        }
+
+    /// Shares(index).Sign in a pool class of the caller's choice; `sent` runs when the request
+    /// goes out on a connection.
+    member this.SignShare
+        (cls: PoolClass)
+        (sent: unit -> unit)
+        (index: uint64)
+        (req: SignRequest)
+        (ct: CancellationToken)
+        : Task<SignOutcome> =
+        task {
+            match this.TryGet req.Key with
+            | ValueSome k when k.SharePubKey <> k.PubKey ->
+                match! this.SignIn cls sent req ct with
+                | Ok s -> return Partial(index, s)
+                | Error o -> return o
+            | _ -> return Refused UnknownKey
         }
 
     member _.Close() =

@@ -24,13 +24,19 @@ type Member =
 /// order of the share indices, which is the same on both VCs.
 type FirstSigner =
     {
-        /// How long the member that decides may take before the next one does.
+        /// How long the member that decides may take to answer, from the moment its request goes
+        /// out, before the next one decides. The request has as long to go out first, so a turn
+        /// ends after twice this time at most.
         Wait: TimeSpan
         /// Whether the member at a share index is known to be unable to sign now. It never decides.
         Out: uint64 -> bool
         /// Whether the request's key may still sign it. Asked before each send: a turn can end
         /// seconds after the pipeline checked the key.
         MaySign: SignRequest -> bool
+        /// Asks the member at a share index, as its Backend.Sign does, and calls the function
+        /// when the request goes out: after the wait for a free connection, which says nothing
+        /// about the member.
+        Sign: uint64 -> (unit -> unit) -> SignRequest -> CancellationToken -> Task<SignOutcome>
     }
 
 /// Checks combined signatures in batches. A burst of attestations gives hundreds of combined
@@ -247,33 +253,52 @@ type RepeatLimit<'K when 'K: equality and 'K: not null>(window: TimeSpan, capaci
 /// The turns of one request that two VCs of an HA pair compete for: the members in `order` decide
 /// one at a time which VC gets it. The VC whose message the deciding member signs asks the
 /// others (AskRest). Asked all at once, the members of an even group can split between the VCs,
-/// and neither gets enough signatures. Used by one reader, not thread safe.
+/// and neither gets enough signatures.
+///
+/// A turn has two limits, each waitFor of the time since the turn began: one until the request
+/// goes out, and from then a new one for the answer. Used by one reader; only the call that a
+/// request went out comes from another thread.
 type private Turns
     (
         order: int[],
         out: int -> bool,
-        waitFor: int -> TimeSpan,
-        ask: int -> unit,
+        waitFor: int -> TimeSpan -> TimeSpan,
+        ask: int -> (unit -> unit) -> unit,
         passed: int -> string -> unit,
         ct: CancellationToken
     ) =
     let asked = Array.zeroCreate<bool> order.Length
     let heard = Array.zeroCreate<bool> order.Length
     let mutable place = -1
+    let gate = obj ()
     let mutable wait = TimeSpan.Zero
+    let mutable began = 0L
+    let mutable wentOut = false
     let mutable turn: CancellationTokenSource | null = null
 
     let endTurn () =
-        match turn with
-        | null -> ()
-        | t ->
-            t.Dispose()
-            turn <- null
+        lock gate (fun () ->
+            match turn with
+            | null -> ()
+            | t ->
+                t.Dispose()
+                turn <- null)
+
+    /// The request to member i went out: its time to answer starts, when it still decides.
+    let sent i =
+        lock gate (fun () ->
+            match turn with
+            | null -> ()
+            | t when order[place] = i && not wentOut && not t.IsCancellationRequested ->
+                wentOut <- true
+                wait <- waitFor i (Diagnostics.Stopwatch.GetElapsedTime began)
+                t.CancelAfter wait
+            | _ -> ())
 
     let send i =
         if not asked[i] then
             asked[i] <- true
-            ask i
+            ask i (fun () -> sent i)
 
     /// Per member position: whether it got the request.
     member _.Asked = asked
@@ -295,8 +320,8 @@ type private Turns
     /// The member that decides now, -1 once every member was asked.
     member _.Decider = if isNull turn then -1 else order[place]
 
-    /// How long the deciding member has.
-    member _.Wait = wait
+    /// The limit the turn is in, and whether its request went out.
+    member _.Limit = lock gate (fun () -> struct (wait, wentOut))
 
     /// Ends with the turn, or with the caller's token.
     member _.Token =
@@ -325,10 +350,15 @@ type private Turns
             this.AskRest()
         else
             let i = order[place]
-            wait <- waitFor i
             let t = CancellationTokenSource.CreateLinkedTokenSource ct
-            t.CancelAfter wait
-            turn <- t
+
+            lock gate (fun () ->
+                began <- Diagnostics.Stopwatch.GetTimestamp()
+                wentOut <- false
+                wait <- waitFor i TimeSpan.Zero
+                t.CancelAfter wait
+                turn <- t)
+
             send i
 
     /// Ends the turns and asks no one.
@@ -793,8 +823,8 @@ module Threshold =
     /// The pipeline's answer for a key whose state does not allow the duty.
     let private notActive = Refused(PolicyDenied "key is not active")
 
-    /// How long a member may decide: `wait`, at most half of the time left for the request, so the
-    /// members after it have the other half.
+    /// One limit of a turn (Turns): `wait`, at most half of the time left for the request. The two
+    /// limits of a turn then take at most three quarters of it, so the members after it have time.
     let turnWait (wait: TimeSpan) (left: TimeSpan) = max (TimeSpan.FromMilliseconds 1.0) (min wait (left / 2.0))
 
     /// The one constructor behind `create`, `createFirst` and `createWith`.
@@ -924,17 +954,29 @@ module Threshold =
                     log.Info
                         $"{name}: member {members[i].Backend.Name} waits for the floor of {req.Key.Short} until epoch {until}: the {Metrics.dutyLabel req.Duty.Kind} is skipped{more}"
 
-        /// Logs that member i, which decides which VC of an HA pair gets the duty, gave no answer
-        /// within `wait`. Same limit as the failure lines.
-        let memberSlow (i: int) (req: SignRequest) (wait: TimeSpan) =
+        /// Counts and logs that member i, which decides which VC of an HA pair gets the duty, did
+        /// not answer within `wait` of the request going out (slow), or that the request did not
+        /// go out within `wait` (busy). Same limit as the failure lines.
+        let turnTimedOut (i: int) (req: SignRequest) (wait: TimeSpan) (wentOut: bool) =
+            let reason = if wentOut then "slow" else "busy"
+            Metrics.haTurnPassed members[i].Backend.Name reason
+
             if log.MinLevel <= LogLevel.Warn then
-                let struct (write, count, last) = repeats[i].Admit(struct (req.Duty.Kind, "slow"), time.GetUtcNow())
+                let struct (write, count, last) = repeats[i].Admit(struct (req.Duty.Kind, reason), time.GetUtcNow())
 
                 if write then
                     let more = if count > 0 then $"; {count} more since {since last} not logged" else ""
+                    let member' = $"member {members[i].Backend.Name}"
+                    let duty = $"the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short}"
+                    let ms = int wait.TotalMilliseconds
 
-                    log.Warn
-                        $"{name}: member {members[i].Backend.Name} gave no answer to the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short} in {int wait.TotalMilliseconds} ms; the next member decides which VC of the HA pair gets it{more}"
+                    let what =
+                        if wentOut then
+                            $"{name}: {member'} gave no answer to {duty} in {ms} ms"
+                        else
+                            $"{name}: {duty} did not go out to {member'} in {ms} ms (no free connection, or no HEALTH answer yet)"
+
+                    log.Warn $"{what}; the next member decides which VC of the HA pair gets it{more}"
 
         /// The position in `members` of the member at a share index.
         let positionOf (index: uint64) =
@@ -1113,8 +1155,15 @@ module Threshold =
 
         /// Asks member i, whose answer goes to `results`. No member call is cancelled once sent, by
         /// the group or the caller: each ends with its answer or its own timeout, so the members'
-        /// marks stay level, and whatever ends a call is the member's own answer.
-        let ask (req: SignRequest) (now: DateTimeOffset) (results: Channel<struct (int * SignOutcome)>) (i: int) =
+        /// marks stay level, and whatever ends a call is the member's own answer. `call` is the
+        /// member's Backend.Sign, or FirstSigner.Sign for a duty with turns.
+        let ask
+            (call: SignRequest -> CancellationToken -> Task<SignOutcome>)
+            (req: SignRequest)
+            (now: DateTimeOffset)
+            (results: Channel<struct (int * SignOutcome)>)
+            (i: int)
+            =
             let x = members[i]
             let timeout = min x.Budget (min (req.Deadline - now) (TimeSpan.FromDays 1.0))
 
@@ -1141,7 +1190,7 @@ module Threshold =
                                         let! o =
                                             task {
                                                 try
-                                                    return! x.Backend.Sign req own.Token
+                                                    return! call req own.Token
                                                 with
                                                 | :? OperationCanceledException -> return Failed SignFailure.Timeout
                                                 | e -> return Failed(Internal e.Message)
@@ -1168,6 +1217,11 @@ module Threshold =
                     | Signed _ -> ()
                     // A floor wait is expected; not ready with no epoch (no trusted time) is a failure line.
                     | Refused(Refusal.NotReadyUntil(ValueSome until)) -> memberFloor i req until
+                    // Normal for an HA pair: the pipeline logs the group's loss at Info.
+                    | Refused(LostToPeer _) ->
+                        if log.MinLevel <= LogLevel.Debug then
+                            log.Debug
+                                $"{name}: member {x.Backend.Name} did not sign the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short}: {outcomeReason outcome}"
                     | _ -> memberFailed i req outcome late
                 }
 
@@ -1177,8 +1231,9 @@ module Threshold =
         // pair gets a duty. Both VCs have the same indices, whatever order their configs list.
         let byIndex = [| 0 .. n - 1 |] |> Array.sortBy (fun i -> members[i].Index)
 
-        let waitFor (f: FirstSigner) (i: int) (req: SignRequest) (now: DateTimeOffset) =
-            turnWait f.Wait (min members[i].Budget (req.Deadline - now))
+        /// The limit of a turn of member i that began `since` ago.
+        let waitFor (f: FirstSigner) (i: int) (req: SignRequest) (since: TimeSpan) =
+            turnWait f.Wait (min (members[i].Budget - since) (req.Deadline - time.GetUtcNow()))
 
         let sign (req: SignRequest) (ct: CancellationToken) : Task<SignOutcome> =
             task {
@@ -1194,8 +1249,8 @@ module Threshold =
                         Turns(
                             byIndex,
                             (fun i -> f.Out members[i].Index),
-                            (fun i -> waitFor f i req (time.GetUtcNow())),
-                            (fun i -> ask req (time.GetUtcNow()) results i),
+                            (fun i since -> waitFor f i req since),
+                            (fun i sent -> ask (f.Sign members[i].Index sent) req (time.GetUtcNow()) results i),
                             (fun i reason -> Metrics.haTurnPassed members[i].Backend.Name reason),
                             ct
                         )
@@ -1213,7 +1268,7 @@ module Threshold =
                     let now = time.GetUtcNow()
 
                     for i in 0 .. n - 1 do
-                        ask req now results i
+                        ask members[i].Backend.Sign req now results i
                 | turns ->
                     // With fewer than m members able to sign this VC cannot complete the duty, and
                     // a signature would only take it from the peer. So the request waits for the
@@ -1348,7 +1403,15 @@ module Threshold =
                             Errored = failures |> Seq.filter (fun struct (_, f) -> not f.IsInternal) |> Seq.length
                         }
 
-                    log.Warn
+                    // Nothing but losses to the peer is normal for an HA pair, no warning. No answer
+                    // at all is not.
+                    let onlyLost =
+                        partials.Count = 0
+                        && failures.Count = 0
+                        && refusals.Count > 0
+                        && refusals |> Seq.forall (fun struct (_, r) -> r.IsLostToPeer)
+
+                    (if onlyLost then log.Debug else log.Warn)
                         $"{name}: not enough signatures for the {Metrics.dutyLabel req.Duty.Kind} of {req.Key.Short}, {m} needed: {tally.Describe}; {memberAnswers asked partials refusals failures}"
 
                     // A member's slashing refusal halts; members that lost to an HA peer
@@ -1377,6 +1440,8 @@ module Threshold =
                         )
                     | None, None, _ :: _, _ -> Refused(Denied($"{name}: {m} of {n} signatures needed", tally))
                     | None, None, [], _ :: _ -> Refused(mergeRefusals others)
+                    | None, None, [], [] when failures.Count = 0 ->
+                        Failed(Unavailable $"{name}: too few members can sign, {m} needed")
                     | None, None, [], [] -> Failed(mergeFailures [ for struct (_, f) in failures -> f ])
 
                 while result.IsNone && received < n do
@@ -1418,8 +1483,8 @@ module Threshold =
                             elif not (maySign ()) then
                                 result <- ValueSome(endWith (fun () -> notActive))
                             else
-                                memberSlow t.Decider req t.Wait
-                                Metrics.haTurnPassed members[t.Decider].Backend.Name "slow"
+                                let struct (wait, wentOut) = t.Limit
+                                turnTimedOut t.Decider req wait wentOut
                                 t.Next()
                     else
                         received <- received + 1

@@ -12,7 +12,9 @@
 /// it ends, so the window keeps under both limits for any pool size. Grow raises the size while
 /// the pool runs; the pool never shrinks.
 ///
-/// Two queues, each first come first served. A connection that comes free goes to the oldest
+/// Three queues, each first come first served. A connection that comes free goes first to the
+/// requests that decide which VC of an HA pair gets a duty: they are few, and a runner that is
+/// asked late because sync committee messages were queued before them loses its turn. Then to the oldest
 /// high request first (the requests the caller marks high: attestations, sync committee
 /// messages, blocks, RANDAO, PTC votes, envelopes), so they wait at most for the requests already
 /// on a connection. Low requests (aggregation and sync aggregation work, exits, registrations,
@@ -29,6 +31,8 @@ open Eplix
 
 [<RequireQualifiedAccess>]
 type PoolClass =
+    /// Before High: the duties two VCs of an HA pair compete for (Threshold.isContested).
+    | First
     | High
     | Low
 
@@ -61,6 +65,7 @@ type ConnectionPool<'C when 'C :> PoolConn and 'C: not struct>
     let mutable started = 0
     let up = HashSet<'C>(HashIdentity.Reference)
     let free = Stack<'C>()
+    let first = LinkedList<TaskCompletionSource<Choice<'C, string>>>()
     let high = LinkedList<TaskCompletionSource<Choice<'C, string>>>()
     let low = LinkedList<TaskCompletionSource<Choice<'C, string>>>()
     let mutable highRun = 0
@@ -182,14 +187,16 @@ type ConnectionPool<'C when 'C :> PoolConn and 'C: not struct>
                 q.RemoveFirst()
                 ValueSome first.Value
 
-        if high.Count = 0 && low.Count = 0 then
+        let urgent = if first.Count > 0 then first else high
+
+        if urgent.Count = 0 && low.Count = 0 then
             ValueNone
-        elif low.Count > 0 && (high.Count = 0 || highRun >= lowEvery - 1) then
+        elif low.Count > 0 && (urgent.Count = 0 || highRun >= lowEvery - 1) then
             highRun <- 0
             pop low
         else
             if low.Count > 0 then highRun <- highRun + 1 else highRun <- 0
-            pop high
+            pop urgent
 
     /// Gives an idle connection to the next waiter, or puts it on the idle stack. Under the gate.
     /// A connection that is not ready leaves the pool instead: false, and the caller calls
@@ -230,8 +237,10 @@ type ConnectionPool<'C when 'C :> PoolConn and 'C: not struct>
     /// `into`, to be failed after the gate: nothing else can serve them.
     let failAllIfNoneLeft (into: ResizeArray<TaskCompletionSource<Choice<'C, string>>>) =
         if up.Count = 0 && dialing = 0 then
+            into.AddRange first
             into.AddRange high
             into.AddRange low
+            first.Clear()
             high.Clear()
             low.Clear()
 
@@ -596,8 +605,9 @@ type ConnectionPool<'C when 'C :> PoolConn and 'C: not struct>
     /// The connections the pool keeps: the size it started with, or more after Grow.
     member _.Size = lock gate (fun () -> target)
 
-    /// Connections up, idle, dialing; requests waiting high and low.
-    member _.Snapshot = lock gate (fun () -> struct (up.Count, free.Count, dialing, high.Count, low.Count))
+    /// Connections up, idle, dialing; requests waiting high (first ones too) and low.
+    member _.Snapshot =
+        lock gate (fun () -> struct (up.Count, free.Count, dialing, first.Count + high.Count, low.Count))
 
     member _.LastError = lock gate (fun () -> lastError)
 
@@ -690,7 +700,13 @@ type ConnectionPool<'C when 'C :> PoolConn and 'C: not struct>
                         match ready with
                         | ValueSome c -> ValueSome(Ok c)
                         | ValueNone ->
-                            let q = if lowEvery = 0 || cls = PoolClass.High then high else low
+                            let q =
+                                match cls with
+                                | _ when lowEvery = 0 -> high
+                                | PoolClass.First -> first
+                                | PoolClass.High -> high
+                                | PoolClass.Low -> low
+
                             q.AddLast tcs |> ignore
                             maintain ()
                             ValueNone)
@@ -706,7 +722,7 @@ type ConnectionPool<'C when 'C :> PoolConn and 'C: not struct>
             | ValueNone ->
                 use _ =
                     ct.Register(fun () ->
-                        let removed = lock gate (fun () -> high.Remove tcs || low.Remove tcs)
+                        let removed = lock gate (fun () -> first.Remove tcs || high.Remove tcs || low.Remove tcs)
 
                         if removed then
                             tcs.TrySetCanceled ct |> ignore)
@@ -756,7 +772,8 @@ type ConnectionPool<'C when 'C :> PoolConn and 'C: not struct>
                     k.Dispose()
                     kick <- null
 
-                let w = List.ofSeq high @ List.ofSeq low
+                let w = List.ofSeq first @ List.ofSeq high @ List.ofSeq low
+                first.Clear()
                 high.Clear()
                 low.Clear()
                 free.Clear()

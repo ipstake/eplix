@@ -262,6 +262,9 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
     /// Published envelopes: (Eth-Blob-Data-Included, content type, body).
     member _.PublishedEnvelopes = publishedEnvelopes
 
+    /// The status of POST /eth/v2/beacon/blocks. Not 200: the block is refused and not kept.
+    member val PublishStatus = HttpStatusCode.OK with get, set
+
     /// The status of POST /eth/v1/beacon/execution_payload_envelopes. Not 200: the envelope is
     /// refused and not kept.
     member val EnvelopeStatus = HttpStatusCode.OK with get, set
@@ -1407,6 +1410,8 @@ type FakeBeaconNode(genesisTime: uint64, secondsPerSlot: int, slotsPerEpoch: int
                     | "POST", [| "eth"; "v1"; "validator"; "register_validator" |] ->
                         registrations.Enqueue body
                         return new HttpResponseMessage(HttpStatusCode.OK)
+                    | "POST", [| "eth"; "v2"; "beacon"; "blocks" |] when this.PublishStatus <> HttpStatusCode.OK ->
+                        return error this.PublishStatus "Invalid signed block"
                     | "POST", [| "eth"; "v2"; "beacon"; "blocks" |] ->
                         let contentType =
                             match req.Content with

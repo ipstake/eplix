@@ -116,6 +116,10 @@ let run (argv: string list) =
                     Wait = TimeSpan.FromSeconds 10.0
                     Out = fun _ -> false
                     MaySign = fun _ -> true
+                    Sign =
+                        fun index sent req ct ->
+                            sent ()
+                            members[int index - 1].Backend.Sign req ct
                 }
 
             Threshold.createFirst first "bench 2 of 3" 2 members TimeProvider.System Log.none

@@ -101,12 +101,16 @@ tests:
   - interval: 1m
     input_series:
       - {series: 'eplix_duties_missed_total{job="eplix",instance="vc1",duty="attestation",reason="split_with_peer"}', values: '0x10 1x30'}
+      - {series: 'eplix_duties_missed_total{job="eplix",instance="vc1",duty="payload_attestation",reason="split_with_peer"}', values: '0x10 1x30'}
+      - {series: 'eplix_duties_missed_total{job="eplix",instance="vc1",duty="payload_attestation",reason="lost_to_peer"}', values: '0+1x40'}
     alert_rule_test:
       - eval_time: 12m
         alertname: EplixDutiesMissed
         exp_alerts:
           - exp_labels: {severity: warning, instance: vc1, duty: attestation, reason: split_with_peer}
             exp_annotations: {summary: "Eplix on vc1 missed 1 attestation duties (split_with_peer)", runbook_url: "docs/runbook.md#eplixdutiesmissed"}
+          - exp_labels: {severity: warning, instance: vc1, duty: payload_attestation, reason: split_with_peer}
+            exp_annotations: {summary: "Eplix on vc1 missed 1 payload_attestation duties (split_with_peer)", runbook_url: "docs/runbook.md#eplixdutiesmissed"}
 
   - interval: 1m
     input_series:

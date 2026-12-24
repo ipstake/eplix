@@ -168,6 +168,7 @@ type private CheckingRunner(accepted: unit -> Set<string>) =
     let listener = new TcpListener(IPAddress.Loopback, 0)
     let cts = new CancellationTokenSource()
     let handshakes = ConcurrentQueue<struct (string * bool * DateTimeOffset)>()
+    let mutable hold: Task = Task.CompletedTask
     let serverKey = ECDsa.Create(ECCurve.NamedCurves.nistP256)
 
     let serverCert =
@@ -267,6 +268,9 @@ type private CheckingRunner(accepted: unit -> Set<string>) =
                     do! ssl.ReadExactlyAsync(body.AsMemory(), cts.Token)
                     let f = Wire.decodeBody body
 
+                    if f.Type = byte Wire.MsgType.Sign then
+                        do! hold
+
                     let answer =
                         match LanguagePrimitives.EnumOfValue<byte, Wire.MsgType> f.Type with
                         | Wire.MsgType.Identity ->
@@ -295,6 +299,9 @@ type private CheckingRunner(accepted: unit -> Set<string>) =
             with _ ->
                 ()
         }
+
+    /// Holds the answer to every SIGN until the task ends.
+    member _.HoldSigns(t: Task) = hold <- t
 
     member _.Port = (listener.LocalEndpoint :?> IPEndPoint).Port
 
@@ -592,7 +599,7 @@ let private load (api: RunnerApi) (stop: CancellationToken) =
         while not stop.IsCancellationRequested do
             use cts = new CancellationTokenSource(TimeSpan.FromSeconds 2.0)
 
-            match! api.Call PoolClass.High Wire.MsgType.Sign [| 1uy |] cts.Token with
+            match! api.Call PoolClass.High ignore Wire.MsgType.Sign [| 1uy |] cts.Token with
             | Reply.Failure f -> failures.Add((Failed f).Describe)
             | _ -> ()
 
@@ -963,6 +970,55 @@ let tests =
                         let struct (up, free, _, _, _) = pool.Snapshot
                         Expect.equal (up, free) (4, 4) "four new connections, idle"
                         pool.Close()
+                    })
+
+            testT
+                "tee: a request reports that it went out when it has a connection, not while it waits for one"
+                (fun () ->
+                    task {
+                        let dir = tempDir ()
+                        let crt = Path.Combine(dir, "c.crt")
+                        let key = Path.Combine(dir, "c.key")
+                        let pki = makePki "N" false
+                        writePair crt key pki
+                        use runner = new CheckingRunner(fun () -> set [ pki.Leaf.Thumbprint ])
+                        let answer = TaskCompletionSource()
+                        runner.HoldSigns answer.Task
+                        let cfg = runnerConfig "r" crt key 1
+
+                        let file =
+                            match TeeModule.clientCertFile cfg Log.none TimeProvider.System with
+                            | Ok f -> f
+                            | Error e -> failtest e
+
+                        let s = teeSettings cfg (TimeSpan.FromSeconds 1.0)
+
+                        let api =
+                            TeeModule.connect s [ cfg, runnerSettings "r" runner.Port file ] Log.none
+                            |> List.exactlyOne
+                            |> snd
+
+                        do! waitFor "one up" 10.0 (fun () -> fst (api.Up()) = 1)
+                        let out = ConcurrentQueue<string>()
+
+                        let call (name: string) cls =
+                            api.Call
+                                cls
+                                (fun () -> out.Enqueue name)
+                                Wire.MsgType.Sign
+                                [| 1uy |]
+                                CancellationToken.None
+
+                        let a = call "a" PoolClass.High
+                        do! waitFor "a went out" 10.0 (fun () -> out.Count = 1)
+                        let b = call "b" PoolClass.High
+                        let c = call "c" PoolClass.First
+                        do! Task.Delay 100
+                        Expect.equal (List.ofSeq out) [ "a" ] "b and c wait for the connection"
+                        answer.SetResult()
+                        let! _ = Task.WhenAll [ a; b; c ]
+                        api.Close()
+                        Expect.equal (List.ofSeq out) [ "a"; "c"; "b" ] "the duty of an HA pair's turn first"
                     })
 
             testT
