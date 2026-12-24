@@ -50,6 +50,14 @@ Each key has 2 of 3 members in the same process that answer at once, on the thre
 
 That is about 0.2 ms of CPU per threshold signature.
 
+With `modules.tee.ha_peer` one member decides before the others are asked, which adds one round trip. `threshold 31 20 all <ms>` and `threshold 31 20 first <ms>` compare the two for 31 keys with a simulated network delay, a timer before each member's answer. Medians of the last signature over 60 rounds (3 interleaved runs of 20) on 8 vCPUs:
+
+| Simulated delay | All at once | First member decides |
+| --- | --- | --- |
+| 5 ms | 12.1 ms | 22.9 ms |
+| 20 ms | 27.4 ms | 48.0 ms |
+| 50 ms | 59.4 ms | 111.3 ms |
+
 ## Dirk path
 
 ```

@@ -225,6 +225,13 @@ type DutyScheduler
     let syncDuties = Dictionary<Epoch, SyncDuty[]>()
     let staleEpochs = HashSet<Epoch>()
     let fetchedAtVersion = Dictionary<Epoch, int64>()
+    /// Epochs whose attester duties no head event has confirmed (named their dependent root)
+    /// since the fetch, with the slot of the fetch or of the last root check.
+    let rootUnseen = Dictionary<Epoch, Slot>()
+    /// Slots without such a head event after which the root is asked for again. A quarter of an
+    /// epoch leaves the late block time to arrive, and the new duties time for their selection
+    /// proofs and subscriptions before the epoch starts.
+    let rootCheckAfter = max 1UL (spec.SlotsPerEpoch / 4UL)
     let headSeen = Dictionary<Slot, TaskCompletionSource>()
     let headRoots = Dictionary<Slot, Root>()
     let headVotes = HeadVotes(nodes.Threshold)
@@ -310,7 +317,7 @@ type DutyScheduler
 
         while not found && i < outcomes.Length do
             match outcomes[i] with
-            | Refused(LostToPeer _) -> found <- true
+            | Refused(LostToPeer _ | SplitWithPeer _) -> found <- true
             | _ -> i <- i + 1
 
         found
@@ -323,7 +330,7 @@ type DutyScheduler
 
         for i in 0 .. outcomes.Length - 1 do
             match outcomes[i] with
-            | Refused(LostToPeer _) -> lost.UnionWith(groupsOf i)
+            | Refused(LostToPeer _ | SplitWithPeer _) -> lost.UnionWith(groupsOf i)
             | Signed _
             | Partial _ -> through.UnionWith(groupsOf i)
             | _ -> ()
@@ -543,6 +550,10 @@ type DutyScheduler
 
                     lock gate (fun () ->
                         attesterDuties[epoch] <- d
+
+                        if data.Length > 0 then
+                            rootUnseen[epoch] <- defaultValueArg clock.CurrentSlot 0UL
+
                         // New duties need new selection proofs.
                         selectionDone.Remove epoch |> ignore
 
@@ -652,6 +663,54 @@ type DutyScheduler
             if missingSync then
                 let! _ = fetchSync epoch indices ct
                 ()
+        }
+
+    /// The attester duties of `epoch` whose dependent root checkRoot must ask for again: no head
+    /// event has named it for rootCheckAfter slots since the fetch (events are off, no stream is
+    /// up, or fewer than `threshold` nodes agree). The next check of the same list is
+    /// rootCheckAfter slots later, if this one fails.
+    let rootCheckDue (epoch: Epoch) =
+        let now = defaultValueArg clock.CurrentSlot 0UL
+
+        lock gate (fun () ->
+            match rootUnseen.TryGetValue epoch, attesterDuties.TryGetValue epoch with
+            | (true, since), (true, d) when now >= since + rootCheckAfter && not (staleEpochs.Contains epoch) ->
+                rootUnseen[epoch] <- now
+                ValueSome d
+            | _ -> ValueNone)
+
+    /// Asks a node for the dependent root of the duties `d` again, with one validator. A node that
+    /// got the last block of an epoch late answered the fetch from an older head, so with
+    /// another root and other slots. Another root marks the duties stale, as a head event does.
+    let checkRoot (epoch: Epoch) (d: Duties<AttesterDuty>) (ct: CancellationToken) =
+        task {
+            match!
+                nodes.CallPreferring(
+                    (fun b -> b.AttesterDuties(epoch, [ d.Data[0].ValidatorIndex ], ct)),
+                    (fun x -> not x.ExecutionOptimistic),
+                    NodeRole.Duties
+                )
+            with
+            | Error e -> log.Debug $"epoch {epoch}: dependent root check: {e.Describe}"
+            | Ok answer ->
+                let root = answer.DependentRoot
+
+                lock gate (fun () ->
+                    match attesterDuties.TryGetValue epoch with
+                    // Not fetched again meanwhile.
+                    | true, x when Object.ReferenceEquals(x, d) ->
+                        rootUnseen.Remove epoch |> ignore
+
+                        if d.DependentRoot <> root && staleEpochs.Add epoch then
+                            log.Info
+                                $"epoch {epoch}: dependent root changed to {root.Hex}; duties will be fetched again"
+                    | _ -> ())
+
+                for x in extensions do
+                    try
+                        x.OnDependentRoot epoch root
+                    with e ->
+                        log.Error $"{x.Name}: dependent root: {e.Message}"
         }
 
     /// Selection proofs for every attester duty of an epoch, then the committee subscriptions
@@ -924,6 +983,9 @@ type DutyScheduler
 
                         byNode[node] <- root
                         let agreed = byNode.Values |> Seq.filter (fun r -> r = root) |> Seq.length >= nodes.Threshold
+
+                        if agreed then
+                            rootUnseen.Remove e |> ignore
 
                         match attesterDuties.TryGetValue e with
                         | true, d when agreed && d.Data.Length > 0 && d.DependentRoot <> root ->
@@ -1642,7 +1704,10 @@ type DutyScheduler
                 | Some t ->
                     let! proposed = t
 
-                    if not proposed then
+                    if proposed then
+                        // A proposal that failed was counted as missed where it failed.
+                        Metrics.completed "block" 1
+                    else
                         note (ProposalFailed(slot, "the Gloas proposal failed"))
                 | None ->
                     note (ProposalFailed(slot, "no Gloas duties module"))
@@ -1657,8 +1722,9 @@ type DutyScheduler
                     Tracing.fail act why
                     Metrics.missed "block" reason 1
                     note (ProposalFailed(slot, why))
-                    // A switched-off proposal was logged once, when the switch changed.
-                    if reason = Metrics.Reason.Paused then
+                    // A switched-off proposal was logged once, when the switch changed. One lost to
+                    // the HA peer is normal, and the pipeline logs the loss at Info.
+                    if reason = Metrics.Reason.Paused || reason = Metrics.Reason.LostToPeer then
                         log.Debug $"slot {slot}: proposal by {d.PubKey.Short} skipped: {why}"
                     else
                         log.Error $"slot {slot}: proposal by {d.PubKey.Short} failed: {why}"
@@ -1983,6 +2049,10 @@ type DutyScheduler
                     for e in [ dutyEpoch; dutyEpoch + 1UL ] do
                         do! fetchEpoch e version ct
 
+                        match rootCheckDue e with
+                        | ValueSome d -> spawn inFlight $"epoch {e} dependent root check" (fun () -> checkRoot e d ct)
+                        | ValueNone -> ()
+
                     for x in extensions do
                         spawn inFlight $"{x.Name} duties" (fun () -> task { do! x.PrepareEpochs view dutyEpoch ct })
 
@@ -2094,6 +2164,7 @@ type DutyScheduler
                                 proposerDuties.Remove old |> ignore
                                 syncDuties.Remove old |> ignore
                                 fetchedAtVersion.Remove old |> ignore
+                                rootUnseen.Remove old |> ignore
                                 selectionDone.Remove old |> ignore
 
                         for old in List.ofSeq dependentVotes.Keys do

@@ -1,6 +1,8 @@
 /// The VC's own work for a burst of threshold signatures, without signers: 2 of 3 members that
 /// answer at once with partial signatures made ahead, so the run measures combining and
-/// verifying only. Run: dotnet run -c Release --project benchmarks/Eplix.Bench -- threshold [keys] [rounds]
+/// verifying only. Run: dotnet run -c Release --project benchmarks/Eplix.Bench -- threshold [keys] [rounds] [all|first] [delay ms]
+/// "first" asks as a VC of an HA pair does (Threshold.createFirst); the delay is a timer before
+/// each member's answer, which stands for the network.
 module Eplix.Bench.ThresholdBench
 
 open System
@@ -36,8 +38,12 @@ let private caps =
         MaxInFlight = 4096
     }
 
-/// A member that answers from a table of partial signatures, without delay.
-let private memberOf (index: uint64) (partials: Collections.Generic.Dictionary<PubKey, BlsSignature>) : Backend =
+/// A member that answers from a table of partial signatures, after `delay` ms.
+let private memberOf
+    (delay: int)
+    (index: uint64)
+    (partials: Collections.Generic.Dictionary<PubKey, BlsSignature>)
+    : Backend =
     {
         Name = $"member {index}"
         Capabilities = caps
@@ -47,7 +53,8 @@ let private memberOf (index: uint64) (partials: Collections.Generic.Dictionary<P
         Sign =
             fun req _ ->
                 task {
-                    do! Task.Yield()
+                    if delay > 0 then do! Task.Delay delay else do! Task.Yield()
+
                     return Partial(index, partials[req.Key])
                 }
         Dispose = fun () -> ValueTask.CompletedTask
@@ -60,7 +67,16 @@ let run (argv: string list) =
         | [ k ] -> int k, 5
         | k :: rs :: _ -> int k, int rs
 
-    printfn "Threshold burst, %d keys, 2 of 3, %d cores" n Environment.ProcessorCount
+    let first = List.tryItem 2 argv = Some "first"
+    let delay = List.tryItem 3 argv |> Option.map int |> Option.defaultValue 0
+
+    printfn
+        "Threshold burst, %d keys, 2 of 3, %d cores, %s, %d ms simulated delay"
+        n
+        Environment.ProcessorCount
+        (if first then "first member decides" else "all members at once")
+        delay
+
     let keys = Array.init n (fun i -> PubKey.Of(Bls.publicKey (ReadOnlySpan(secretOf i))))
     let d = data 64UL
 
@@ -83,19 +99,32 @@ let run (argv: string list) =
     |> ignore
 
     let group =
-        Threshold.create
-            "bench 2 of 3"
-            2
+        let members =
             [
                 for x in 0..2 ->
                     {
-                        Backend = memberOf (uint64 (x + 1)) tables[x]
+                        Backend = memberOf delay (uint64 (x + 1)) tables[x]
                         Index = uint64 (x + 1)
                         Budget = TimeSpan.FromSeconds 30.0
                     }
             ]
-            TimeProvider.System
-            Log.none
+
+        if first then
+            // A wait no answer reaches, so the run measures the extra round alone.
+            let first =
+                {
+                    Wait = TimeSpan.FromSeconds 10.0
+                    Out = fun _ -> false
+                    MaySign = fun _ -> true
+                    Sign =
+                        fun index sent req ct ->
+                            sent ()
+                            members[int index - 1].Backend.Sign req ct
+                }
+
+            Threshold.createFirst first "bench 2 of 3" 2 members TimeProvider.System Log.none
+        else
+            Threshold.create "bench 2 of 3" 2 members TimeProvider.System Log.none
 
     for round in 0..rounds do
         let latencies = Array.zeroCreate<float> n

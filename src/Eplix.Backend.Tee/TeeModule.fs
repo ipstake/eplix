@@ -9,7 +9,8 @@
 ///     "keys": [ "0x..." ], "keys_file": "<file>",
 ///     "timeout_ms": 2000, "dial_timeout_ms": 30000, "priority_low_every": 8,
 ///     "refresh_interval_seconds": 384, "attestation_ca_file": "<PEM bundle>",
-///     "reload_interval_seconds": 10, "rotate_within_seconds": 300, "ha_peer": false }
+///     "reload_interval_seconds": 10, "rotate_within_seconds": 300, "ha_peer": false,
+///     "ha_first_wait_ms": 500 }
 /// client_cert holds the client's certificate first, then any intermediates; all of them go to
 /// the runner in the TLS handshake. The client certificates and attestation_ca_file reload while
 /// running: every reload_interval_seconds, soon after a change in
@@ -24,6 +25,10 @@
 /// signing. Every other slashing refusal still halts the key. The core refuses ha_peer when the
 /// local, dirk or web3signer module is configured, fails the start when the local or web3signer
 /// module holds a key without a section, and refuses keymanager imports.
+/// With ha_peer a group asks one member first for the duties of those codes, in the order of the
+/// share indices; the VC it signs for asks the others. ha_first_wait_ms: how long that member has
+/// to answer, from the moment the request goes out, before the next one decides. The request has as
+/// long to get a free connection first (see FirstSigner).
 /// A key a runner lists with its own key as the share is a whole key and signs through that
 /// runner alone. A key it lists with another share key is a share of a threshold key; the
 /// group the runner is a member of signs it, m of n, combined in Eplix. Only the keys named in
@@ -103,6 +108,9 @@ type Settings =
         RotateWithin: TimeSpan
         /// modules.tee.ha_peer: "already signed" refusals are lost to an HA peer, not slashable.
         HaPeer: bool
+        /// With HaPeer: how long a group waits for the member that decides which VC of the pair
+        /// gets a duty before it asks the next one.
+        HaFirstWait: TimeSpan
         /// Mainnet or not, from the core config: on mainnet azure-maa and aws-nitro runners need
         /// key_release_sha256.
         Network: Attest.NetworkKind
@@ -314,6 +322,7 @@ let parseSettings (section: ConfigSection) : Result<Settings, string list> =
                     "rotate_within_seconds"
                     "signing"
                     "ha_peer"
+                    "ha_first_wait_ms"
                 ]
 
         if not errors.IsEmpty then
@@ -401,6 +410,7 @@ let parseSettings (section: ConfigSection) : Result<Settings, string list> =
                             (match tryProp e "ha_peer" with
                              | ValueSome _ -> boolField e "ha_peer"
                              | ValueNone -> false)
+                        HaFirstWait = ms "ha_first_wait_ms" 500.0 10UL 60_000UL
                         Network = if section.Mainnet then Attest.NetworkKind.Mainnet else Attest.NetworkKind.Testnet
                     }
             with :? JsonDecodeError as x ->
@@ -525,6 +535,7 @@ type TeeSet(runners: (RunnerConfig * RunnerApi) list, settings: Settings, time: 
         for KeyValue(_, x) in endpoints do
             x.HaPeer <- settings.HaPeer
 
+    let mutable maySign: SignRequest -> bool = fun _ -> true
     let wholeKey = [ for KeyValue(n, x) in endpoints -> n, x, x.WholeKeys $"tee {n}" ]
     let mutable lastAnswers: MemberAnswer list = []
     let mutable refused: (PubKey * string) list = []
@@ -548,12 +559,31 @@ type TeeSet(runners: (RunnerConfig * RunnerApi) list, settings: Settings, time: 
                             }
                     ]
 
-                g, Threshold.create groupName g.Threshold members time log
+                if settings.HaPeer then
+                    let byIndex = dict [ for runner, index in g.Members -> index, endpoints[runner] ]
+
+                    let first =
+                        {
+                            Wait = settings.HaFirstWait
+                            Out = fun index -> byIndex[index].CannotSign
+                            MaySign = fun req -> maySign req
+                            Sign = fun index sent req ct -> byIndex[index].SignShare PoolClass.First sent index req ct
+                        }
+
+                    g, Threshold.createFirst first groupName g.Threshold members time log
+                else
+                    g, Threshold.create groupName g.Threshold members time log
         ]
 
     let groupArray = Array.ofList groups
 
     member _.Endpoints = endpoints |> Map.toList |> List.map snd
+
+    /// Whether a request's key may still sign it (setFor gives the registry's answer). The groups
+    /// of an HA pair ask before each send.
+    member _.MaySign
+        with get () = maySign
+        and set v = maySign <- v
 
     /// What each runner answered at the last Discover: every validator key it listed (whole or
     /// share, allowed or not), or nothing when the call failed. A failed runner keeps its old
@@ -743,6 +773,28 @@ let prepare
                     go ((r, rs) :: acc) tail
 
     go [] s.Runners
+
+/// The TeeSet of a running VC.
+let setFor
+    (registry: KeyRegistry)
+    (runners: (RunnerConfig * RunnerApi) list)
+    (settings: Settings)
+    (time: TimeProvider)
+    (log: Log)
+    : TeeSet =
+    let set = TeeSet(runners, settings, time, log)
+    set.MaySign <- KeyRules.allowed registry
+    set
+
+/// The start line of one group with ha_peer: the order in which its runners decide, by share
+/// index, and the wait in use (Threshold.turnWait; a duty near its deadline gets less).
+let haOrderLine (s: Settings) (g: GroupConfig) : string =
+    let order =
+        g.Members |> List.sortBy snd |> List.map (fun (runner, index) -> $"{runner} (share {index})")
+
+    let wait = Threshold.turnWait s.HaFirstWait s.Timeout
+
+    $"""tee: ha_peer on, group {g.Threshold} of {g.Members.Length}: for attestations, blocks, PTC votes and payload envelopes the runners decide one at a time which VC signs, in the order {String.Join(", ", order)}; the next one after {wait.TotalMilliseconds} ms without a free connection, or {wait.TotalMilliseconds} ms after the request went out without an answer. On the peer each share must be on the same runner"""
 
 /// One pool per runner, dialing at once.
 let connect
@@ -963,7 +1015,7 @@ let create () : Module =
                         with
                         | Error e -> return Error e
                         | Ok(prepared, ca) ->
-                            let set = TeeSet(connect s prepared core.Log, s, core.Clock.Time, core.Log)
+                            let set = setFor core.Registry (connect s prepared core.Log) s core.Clock.Time core.Log
                             // HEALTH: at each new connection, now, and each epoch,
                             // all in the background.
                             let clock = core.Clock
@@ -987,6 +1039,9 @@ let create () : Module =
 
                             if s.HaPeer then
                                 core.Log.Info Mapping.haPeerStartLine
+
+                                for g in s.Groups do
+                                    core.Log.Info(haOrderLine s g)
 
                             let stopper = new CancellationTokenSource()
                             let stopToken = stopper.Token

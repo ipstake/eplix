@@ -128,6 +128,9 @@ type DutyExtension =
         Topics: string list
         OnEvent: SseEvent -> unit
         OnHead: HeadEvent -> unit
+        /// The dependent root of an epoch's attester duties, from a check the scheduler makes when
+        /// no head event named it (Scheduler, checkRoot).
+        OnDependentRoot: Epoch -> Root -> unit
         /// Once per slot after the scheduler fetched the duties of `epoch` and the next epoch.
         /// `epoch` is the clock's epoch: never ask a node for duties past `epoch` + 1.
         PrepareEpochs: SchedulerView -> Epoch -> CancellationToken -> Task
@@ -149,6 +152,7 @@ module DutyExtension =
             Topics = []
             OnEvent = ignore
             OnHead = ignore
+            OnDependentRoot = fun _ _ -> ()
             PrepareEpochs = fun _ _ _ -> Task.CompletedTask
             RunSlot = fun _ _ _ -> Task.CompletedTask
             Propose = fun _ _ _ -> ValueNone

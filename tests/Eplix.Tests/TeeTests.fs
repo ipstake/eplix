@@ -102,8 +102,15 @@ type FakeRunner(name: string, keys: (PubKey * byte[]) list) =
     let mutable connectionGate: Task = Task.CompletedTask
     let mutable openConnection: TaskCompletionSource | null = null
     let grown = ConcurrentQueue<int>()
+    let signClasses = ConcurrentQueue<PoolClass>()
 
     member _.Calls = calls
+
+    /// The pool class of each SIGN, in order.
+    member _.SignClasses = List.ofSeq signClasses
+
+    /// Connections the pool reports up, of 1.
+    member val ConnectionsUp = 1 with get, set
 
     /// The sizes the module asked the pool of this runner to grow to, in order.
     member _.Grown = List.ofSeq grown
@@ -145,6 +152,18 @@ type FakeRunner(name: string, keys: (PubKey * byte[]) list) =
 
         connected.Trigger()
 
+    /// A connection comes free for the waiting requests.
+    member _.FreeConnection() =
+        match openConnection with
+        | null -> ()
+        | gate ->
+            openConnection <- null
+            connectionGate <- Task.CompletedTask
+            gate.SetResult()
+
+    /// How long the runner takes to answer a SIGN once it has it.
+    member val AnswerAfter = TimeSpan.Zero with get, set
+
     /// Makes the runner answer `f payload` instead of signing, where f gives a reply.
     member _.Behave(f: byte[] -> Reply voption) = behaviour <- f
 
@@ -155,14 +174,19 @@ type FakeRunner(name: string, keys: (PubKey * byte[]) list) =
         {
             Name = name
             Call =
-                fun _ t payload _ ->
+                fun cls sent t payload _ ->
                     task {
+                        if t = Wire.MsgType.Sign then
+                            signClasses.Enqueue cls
+
                         do! connectionGate
                         Interlocked.Increment &calls |> ignore
                         let held = sendGate t
 
                         if t = Wire.MsgType.Sign && not held then
                             Interlocked.Increment &signCalls |> ignore
+                            sent ()
+                            do! Task.Delay this.AnswerAfter
 
                         if t = Wire.MsgType.Health then
                             do! healthGate
@@ -201,7 +225,7 @@ type FakeRunner(name: string, keys: (PubKey * byte[]) list) =
                                 | _ -> return Reply.Failure(Internal "the test registered no root for this payload")
                             | _ -> return Reply.Failure(Internal "not faked")
                     }
-            Up = fun () -> 1, 1
+            Up = fun () -> this.ConnectionsUp, 1
             LastError = fun () -> ""
             Connected = connected.Publish
             FirstUp = firstUp.Publish
@@ -323,6 +347,7 @@ let private teeSettings: TeeModule.Settings =
         ReloadInterval = TimeSpan.Zero
         RotateWithin = TimeSpan.FromSeconds 300.0
         HaPeer = false
+        HaFirstWait = TimeSpan.FromMilliseconds 500.0
         Network = Attest.NetworkKind.Testnet
     }
 
@@ -340,7 +365,11 @@ let private runnerCfg (n: string) : TeeModule.RunnerConfig =
     }
 
 /// Three fake runners with one share each of 2 of 3 keys, and a whole key on the first.
-let private teeSetLog (log: Log) =
+let internal teeSetOn
+    (make: (TeeModule.RunnerConfig * RunnerApi) list -> TeeModule.Settings -> TimeProvider -> Log -> TeeModule.TeeSet)
+    (change: TeeModule.Settings -> TeeModule.Settings)
+    (log: Log)
+    =
     let groupKeys = [ for s in 0..1 -> shamir (900 + s) 2 [ 1UL; 2UL; 3UL ] ]
     let whole = secretOf 77
 
@@ -363,17 +392,17 @@ let private teeSetLog (log: Log) =
                     }
                 ]
         }
+        |> change
 
     let set =
-        TeeModule.TeeSet(
-            [ for r, f in List.zip settings.Runners runners -> r, f.Api ],
-            settings,
-            TimeProvider.System,
-            log
-        )
+        make [ for r, f in List.zip settings.Runners runners -> r, f.Api ] settings TimeProvider.System log
 
     set, runners, groupKeys, whole
 
+let internal teeSetWith =
+    teeSetOn (fun runners settings time log -> TeeModule.TeeSet(runners, settings, time, log))
+
+let private teeSetLog (log: Log) = teeSetWith id log
 let private teeSet () = teeSetLog Log.none
 
 /// tee-signer's answer to a vote at or below a key's floor (server.go sign): FLOOR with the
@@ -1323,6 +1352,60 @@ let tests =
                                 pool.Close()
                             })
 
+                    testT
+                        "requests that decide an HA pair's duty go before the other high ones; low ones still get theirs"
+                        (fun () ->
+                            task {
+                                let conn = FakeConn 0
+
+                                let pool =
+                                    new ConnectionPool<FakeConn>(
+                                        "p",
+                                        1,
+                                        3,
+                                        TimeSpan.FromSeconds 5.0,
+                                        (fun _ -> Task.FromResult conn),
+                                        Log.none
+                                    )
+
+                                pool.Start()
+                                let! _ = pool.Take(PoolClass.High, CancellationToken.None)
+                                let order = ConcurrentQueue<string>()
+
+                                let waiter (label: string) cls ct =
+                                    task {
+                                        match! pool.Take(cls, ct) with
+                                        | Ok c ->
+                                            order.Enqueue label
+                                            pool.Done c
+                                        | Error _ -> ()
+                                    }
+
+                                use gone = new CancellationTokenSource()
+
+                                let ws: Task list =
+                                    [
+                                        waiter "low1" PoolClass.Low CancellationToken.None
+                                        for i in 1..3 do
+                                            waiter $"high{i}" PoolClass.High CancellationToken.None
+                                        waiter "gone" PoolClass.First gone.Token
+                                        for i in 1..3 do
+                                            waiter $"first{i}" PoolClass.First CancellationToken.None
+                                    ]
+
+                                waitFor (fun () -> let struct (_, _, _, h, l) = pool.Snapshot in h = 7 && l = 1)
+                                gone.Cancel()
+                                pool.Done conn
+                                do! Task.WhenAll ws
+
+                                Expect.equal
+                                    (List.ofSeq order)
+                                    [ "first1"; "first2"; "low1"; "first3"; "high1"; "high2"; "high3" ]
+                                    "order"
+
+                                pool.Close()
+                            })
+
                     testT "without priority requests go first come first served" (fun () ->
                         task {
                             let pool =
@@ -1347,7 +1430,13 @@ let tests =
 
                             let ws =
                                 [
-                                    for label, cls in [ "a", PoolClass.Low; "b", PoolClass.High; "c", PoolClass.Low ] ->
+                                    for label, cls in
+                                        [
+                                            "a", PoolClass.Low
+                                            "b", PoolClass.High
+                                            "c", PoolClass.First
+                                            "d", PoolClass.Low
+                                        ] ->
                                         task {
                                             match! pool.Take(cls, CancellationToken.None) with
                                             | Ok c ->
@@ -1358,10 +1447,10 @@ let tests =
                                         :> Task
                                 ]
 
-                            waitFor (fun () -> let struct (_, _, _, h, _) = pool.Snapshot in h = 3)
+                            waitFor (fun () -> let struct (_, _, _, h, _) = pool.Snapshot in h = 4)
                             pool.Done held
                             do! Task.WhenAll ws
-                            Expect.equal (List.ofSeq order) [ "a"; "b"; "c" ] "first come first served"
+                            Expect.equal (List.ofSeq order) [ "a"; "b"; "c"; "d" ] "first come first served"
                             pool.Close()
                         })
 
@@ -1407,6 +1496,38 @@ let tests =
                                 Expect.isLessThan sw.Elapsed (TimeSpan.FromSeconds 3.0) "1 s backoff"
                                 pool.Close()
                             })
+
+                    testT "every waiting request fails at once when the last dial fails or the pool closes" (fun () ->
+                        task {
+                            for close in [ false; true ] do
+                                let dialed = TaskCompletionSource<FakeConn>()
+
+                                let pool =
+                                    new ConnectionPool<FakeConn>(
+                                        "p",
+                                        1,
+                                        8,
+                                        TimeSpan.FromSeconds 60.0,
+                                        (fun _ -> dialed.Task),
+                                        Log.none
+                                    )
+
+                                pool.Start()
+
+                                let waiting =
+                                    [
+                                        for cls in [ PoolClass.First; PoolClass.High; PoolClass.Low ] ->
+                                            pool.Take(cls, CancellationToken.None)
+                                    ]
+
+                                waitFor (fun () -> let struct (_, _, _, h, l) = pool.Snapshot in h = 2 && l = 1)
+
+                                if close then pool.Close() else dialed.SetException(IOException "connection refused")
+
+                                let! answers = Task.WhenAll(waiting).WaitAsync(TimeSpan.FromSeconds 5.0)
+                                Expect.isTrue (answers |> Array.forall Result.isError) $"close {close}"
+                                pool.Close()
+                        })
 
                     testT "a request that gives up waiting is never served" (fun () ->
                         task {
@@ -2401,7 +2522,7 @@ let tests =
                                 let silent =
                                     { silentFake.Api with
                                         Call =
-                                            fun cls t payload ct ->
+                                            fun cls sent t payload ct ->
                                                 if t = Wire.MsgType.PublicKeys then
                                                     task {
                                                         try
@@ -2412,7 +2533,7 @@ let tests =
                                                         return Reply.Failure SignFailure.Timeout
                                                     }
                                                 else
-                                                    silentFake.Api.Call cls t payload ct
+                                                    silentFake.Api.Call cls sent t payload ct
                                     }
 
                                 let settings =
@@ -2578,8 +2699,8 @@ let tests =
                                 let r3 =
                                     { good.Api with
                                         Call =
-                                            fun cls t payload ct ->
-                                                (if switched then bad else good).Api.Call cls t payload ct
+                                            fun cls sent t payload ct ->
+                                                (if switched then bad else good).Api.Call cls sent t payload ct
                                     }
 
                                 let runners =

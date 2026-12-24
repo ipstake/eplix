@@ -63,6 +63,7 @@
     <Compile Include="GraffitiTests.fs" />
     <Compile Include="SigningJitterTests.fs" />
     <Compile Include="HaPeerTests.fs" />
+    <Compile Include="HaFirstTests.fs" />
     <Compile Include="FuzzTests.fs" />
     <Compile Include="RunnerTests.fs" />
     <Compile Include="DomainTypeTests.fs" />

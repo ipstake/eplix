@@ -16,8 +16,8 @@ groups:
           runbook_url: "docs/runbook.md#eplixdown"
       # Misses with reason="paused" come from an operator switch (stop_signing, paused_duties):
       # expected while it is held, so they fire no alert. Misses with reason="lost_to_peer" are
-      # duties the HA peer signed (modules.tee.ha_peer): the pair did them, so they fire no alert
-      # either. Both keep EplixNoDutiesCompleted quiet only when they reach one per active key in
+      # duties the HA peer signed first (modules.tee.ha_peer) and may have completed, so they fire no
+      # alert either; reason="split_with_peer" (neither VC can complete the duty) does. Both keep EplixNoDutiesCompleted quiet only when they reach one per active key in
       # 15m. Each key has two or three attestations there, so a full pause, or a VC that loses
       # every duty to its peer, always reaches it, and a pause of a few keys does not hide a stall
       # of the others; a pause of about 40% of the keys or more reaches it too.

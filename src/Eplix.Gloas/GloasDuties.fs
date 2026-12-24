@@ -371,6 +371,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                     log.Warn $"slot {slot}: payload attestation data: {e}"
                 | Ok ValueNone -> log.Info $"slot {slot}: the node saw no block; no PTC vote (validator.md)"
                 | Ok(ValueSome data) when data.Slot <> slot ->
+                    Metrics.missed "payload_attestation" Metrics.Reason.BeaconNode mine.Length
                     log.Warn $"slot {slot}: payload attestation data for slot {data.Slot}"
                 | Ok(ValueSome data) ->
                     let deadline = clock.SlotStart(slot + 1UL)
@@ -385,6 +386,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                             (Duty.PayloadAttestation data)
 
                     let! outcomes = pipeline.SignBurst(reqs, ct)
+                    Metrics.missedOutcomes "payload_attestation" outcomes
 
                     let msgs =
                         Array.zip mine outcomes
@@ -398,6 +400,7 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                         Signature = s
                                     }
                             | Refused(Paused _) -> None // an emergency switch, logged once when it changed
+                            | Refused(LostToPeer _) -> None // normal for an HA pair, the pipeline logs it at Info
                             | o ->
                                 log.Warn $"slot {slot}: PTC vote of {d.PubKey.Short} not signed: {o.Describe}"
                                 None)
@@ -1137,9 +1140,37 @@ type GloasDuties(core: CoreServices, settings: Settings) =
                                             return fail Metrics.Reason.Submit $"publish envelope: {err.Describe}"
                                     | other ->
                                         return fail (Metrics.missReason other) $"envelope signature: {other.Describe}"
+                        // Normal for an HA pair: the pipeline logs the loss at Info.
+                        | Refused(LostToPeer _ as r) ->
+                            Metrics.missed "block" Metrics.Reason.LostToPeer 1
+                            note (ProposalFailed(slot, $"block signature: {r.Describe}"))
+                            log.Debug $"slot {slot}: proposal by {d.PubKey.Short} skipped: {r.Describe}"
+                            return false
                         | other -> return fail (Metrics.missReason other) $"block signature: {other.Describe}"
             | other -> return fail (Metrics.missReason other) $"RANDAO reveal: {other.Describe}"
         }
+
+    /// Marks PTC duties stale when `root`, the dependent root of the attester duties of `epoch`, is
+    /// not the one they were fetched under (beacon-APIs duties/ptc.yaml). `now` is the epoch of
+    /// the head that names it. After the fork epoch both duties of an epoch have the same root.
+    /// The fork epoch's PTC duties have the last block before the fork, the root of the attester
+    /// duties of the epoch after it.
+    let checkPtcRoot (now: Epoch) (epoch: Epoch) (root: Root) =
+        lock gate (fun () ->
+            let check e =
+                match ptcDuties.TryGetValue e with
+                // Also an answer with no duty: a reorg may give a key of this VC
+                // a seat. Not the entry stored while no key was active (no root).
+                | true, d when d.DependentRoot <> Root.Zero && d.DependentRoot <> root ->
+                    if staleEpochs.Add e then
+                        log.Info $"epoch {e}: dependent root changed; PTC duties will be fetched again"
+                | _ -> ()
+
+            if epoch = now + 1UL && isForkEpoch now then
+                check now
+
+            if not (isForkEpoch epoch) then
+                check epoch)
 
     member _.Events = events
 
@@ -1167,29 +1198,13 @@ type GloasDuties(core: CoreServices, settings: Settings) =
             OnHead =
                 fun ev ->
                     let epoch = spec.EpochOf ev.Slot
-
-                    lock gate (fun () ->
-                        let check e (root: Root) =
-                            match ptcDuties.TryGetValue e with
-                            // Also an answer with no duty: a reorg may give a key of this VC
-                            // a seat. Not the entry stored while no key was active (no root).
-                            | true, d when d.DependentRoot <> Root.Zero && d.DependentRoot <> root ->
-                                if staleEpochs.Add e then
-                                    log.Info $"epoch {e}: dependent root changed; PTC duties will be fetched again"
-                            | _ -> ()
-                        // beacon-APIs duties/ptc.yaml. After the fork epoch the root of an epoch's
-                        // duties is current_epoch_dependent_root of a head event in that epoch
-                        // and next_epoch_dependent_root of one in the epoch before. The fork
-                        // epoch's root is the last block before the fork: next_epoch_dependent_root
-                        // of a head event in the fork epoch itself. Before the fork there are no
-                        // duties to check.
-                        if isForkEpoch epoch then
-                            check epoch ev.CurrentDutyDependentRoot
-                        else
-                            check epoch ev.PreviousDutyDependentRoot
-
-                        if not (isForkEpoch (epoch + 1UL)) then
-                            check (epoch + 1UL) ev.CurrentDutyDependentRoot)
+                    checkPtcRoot epoch epoch ev.PreviousDutyDependentRoot
+                    checkPtcRoot epoch (epoch + 1UL) ev.CurrentDutyDependentRoot
+            OnDependentRoot =
+                fun epoch root ->
+                    match clock.CurrentSlot with
+                    | ValueSome now -> checkPtcRoot (spec.EpochOf now) epoch root
+                    | ValueNone -> ()
             PrepareEpochs =
                 fun view epoch ct ->
                     holding prepareGate ct (fun () ->

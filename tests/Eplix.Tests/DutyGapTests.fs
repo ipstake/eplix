@@ -19,6 +19,8 @@ let private attested (n: FakeBeaconNode) = n.Submissions |> Seq.map (fun s -> s.
 let private attesterFetches (n: FakeBeaconNode) (epoch: Epoch) =
     n.RequestCount $"POST /eth/v1/validator/duties/attester/{epoch}"
 
+let private ptcFetches (n: FakeBeaconNode) (epoch: Epoch) = n.RequestCount $"POST /eth/v1/validator/duties/ptc/{epoch}"
+
 let private reorgMovesDuties () =
     task {
         let h = harness ()
@@ -26,7 +28,7 @@ let private reorgMovesDuties () =
         let vc = startVc h { defaults with UseEvents = true }
         // Epoch 1: validator i attests in slot 8 + i.
         do! h.RunSlots(0UL, 10UL)
-        Expect.equal (attesterFetches h.Node 1UL) 1 "epoch 1 duties fetched once so far"
+        do! waitUntil vc "the root check of epoch 1" (fun () -> attesterFetches h.Node 1UL = 2)
         // A reorg swaps the slots of validators 4 and 6 in epoch 1 and changes every dependent root.
         h.Node.DutySlotOverride <-
             fun v epoch ->
@@ -39,7 +41,7 @@ let private reorgMovesDuties () =
         do! headUntilDone h 11UL h.Node.EmitHead
         do! h.RunSlots(12UL, 15UL)
         do! vc.Stop()
-        Expect.isGreaterThanOrEqual (attesterFetches h.Node 1UL) 2 $"duties of epoch 1 fetched again; log:\n{vc.Log}"
+        Expect.isGreaterThanOrEqual (attesterFetches h.Node 1UL) 3 $"duties of epoch 1 fetched again; log:\n{vc.Log}"
         let at s = attested h.Node |> List.filter (fun (_, x) -> x = s) |> List.map fst
         Expect.equal (at 12UL) [ 6UL ] "slot 12: the duty that moved there"
         Expect.equal (at 14UL) [ 4UL ] "slot 14: validator 4's new slot"
@@ -914,7 +916,8 @@ let private dutiesNeverPastNextEpoch () =
         Expect.isFalse (vc.Log.Contains "Invalid epoch value") "no refused request in the log"
 
         for e in 0UL .. 4UL do
-            Expect.equal (attesterFetches h.Node e) 1 $"epoch {e}: attester duties fetched once"
+            // The events are off, so the root of each list is checked once.
+            Expect.equal (attesterFetches h.Node e) 2 $"epoch {e}: attester duties fetched once, root checked once"
 
             Expect.isGreaterThanOrEqual
                 (h.Node.RequestCount $"GET /eth/v1/validator/duties/proposer/{e}")
@@ -1258,13 +1261,19 @@ let private dependentRootNeedsThreshold () =
                     UseEvents = true
                 }
 
-        do! h.RunSlots(0UL, 3UL)
-        let fetches () = attesterFetches h.Node 1UL + attesterFetches other 1UL
-        Expect.equal (fetches ()) 1 "epoch 1 duties fetched once"
-
         do!
             waitUntil vc "both event streams" (fun () ->
                 h.Node.RequestCount "GET /eth/v1/events" > 0 && other.RequestCount "GET /eth/v1/events" > 0)
+
+        // Both nodes confirm the root, so there is no root check.
+        for s in 0UL .. 3UL do
+            do!
+                headUntilDone h s (fun s ->
+                    h.Node.EmitHead s
+                    other.EmitHead s)
+
+        let fetches () = attesterFetches h.Node 1UL + attesterFetches other 1UL
+        Expect.equal (fetches ()) 1 "epoch 1 duties fetched once"
         // Only node 1 reports the new roots.
         other.Reorg()
         advanceTo h (h.Clock.SlotStart 4UL + TimeSpan.FromMilliseconds 100.0)
@@ -1611,6 +1620,76 @@ let private lateHeadStartsSyncMessages () =
         do! vc.Stop()
     }
 
+/// The node answers the fetch of epoch 2's duties, made in epoch 1, from a head that lacks the last
+/// block before epoch 1, so with another root and other slots. No head event tells the VC: its
+/// events are off, or a stream is up and silent, as in an outage.
+let private lateBlockWithoutEvents (useEvents: bool) () =
+    task {
+        let h = harnessFor "minimal" secondsPerSlot slotsPerEpoch 1UL []
+        addValidators [ h.Node ] 8
+        h.Node.PtcSlots[17UL] <- [| 1UL |]
+        let vc = startVc h { defaults with UseEvents = useEvents }
+        do! h.RunSlots(0UL, 7UL)
+
+        h.Node.DutySlotOverride <-
+            fun v epoch ->
+                match v.Index, epoch with
+                | 4UL, 2UL -> ValueSome 22UL
+                | 6UL, 2UL -> ValueSome 20UL
+                | _ -> ValueNone
+
+        do! h.RunSlots(8UL, 9UL)
+        do! waitUntil vc "the duties of epoch 2" (fun () -> attesterFetches h.Node 2UL = 1)
+        do! waitUntil vc "the PTC duties of epoch 2" (fun () -> ptcFetches h.Node 2UL = 1)
+        // The late block arrives: the right duties, under another root.
+        h.Node.DutySlotOverride <- fun _ _ -> ValueNone
+        h.Node.PtcSlots.TryRemove 17UL |> ignore
+        h.Node.PtcSlots[18UL] <- [| 1UL |]
+        h.Node.Reorg()
+
+        for s in 10UL .. 23UL do
+            do! h.RunSlots(s, s)
+            do! Task.Delay 30
+
+        do! vc.Stop()
+
+        let epoch2 = attested h.Node |> List.filter (fun (_, s) -> s / 8UL = 2UL) |> List.sort
+
+        Expect.equal
+            epoch2
+            [ for i in 0UL .. 7UL -> i, 16UL + i ]
+            $"epoch 2: each key in its right slot; log:\n{vc.Log}"
+
+        Expect.equal (ptcFetches h.Node 2UL) 2 $"the PTC duties of epoch 2 are fetched again once; log:\n{vc.Log}"
+    }
+
+/// What the re-check costs when nothing changed: one request with one validator per epoch and
+/// list, and none when head events name the roots.
+let private rootCheckCost (events: bool) () =
+    task {
+        let h = harness ()
+        addValidators [ h.Node ] 8
+        let vc = startVc h { defaults with UseEvents = events }
+
+        for s in 0UL .. 31UL do
+            if events then
+                do! headUntilDone h s h.Node.EmitHead
+            else
+                do! h.RunSlots(s, s)
+                do! Task.Delay 20
+
+        do! vc.Stop()
+
+        // Epoch 4's list was fetched in slot 24, so its check came too.
+        for epoch in 0UL .. 4UL do
+            Expect.equal
+                (attesterFetches h.Node epoch)
+                (if events then 1 else 2)
+                $"requests for epoch {epoch}; log:\n{vc.Log}"
+
+        Expect.isFalse (vc.Lines |> Seq.exists (fun l -> l.Contains "dependent root changed")) "nothing changed"
+    }
+
 [<Tests>]
 let reviewTests =
     testSequenced
@@ -1633,6 +1712,12 @@ let reviewTests =
             testT "the next epoch's selection proofs do not wait for a failing run" nextEpochSelectionDoesNotWait
             testT "epoch start work that ends late prepares the keys it activated" lateEpochWorkPreparesNewKey
             testT "a head event after the attestation due time starts sync messages" lateHeadStartsSyncMessages
+            testT "events off: duties fetched before a late block are fetched again" (lateBlockWithoutEvents false)
+            testT
+                "no head event comes: duties fetched before a late block are fetched again"
+                (lateBlockWithoutEvents true)
+            testT "events off: one root check per epoch's duties" (rootCheckCost false)
+            testT "with head events: no root check" (rootCheckCost true)
         ]
 
 [<Tests>]
