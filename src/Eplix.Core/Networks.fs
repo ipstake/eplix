@@ -1,14 +1,15 @@
 /// Built-in chain configs for the public networks, picked with `network` (`--network`) in place
 /// of a `chain_config` file. Each is the identity part of the network's official config.yaml:
 /// name, preset, genesis, fork schedule, slot time and deposit contract. The start-up check
-/// compares them with every beacon node's spec, as it does a file. Hoodi and Sepolia also carry
-/// their GAS_LIMIT_SCHEDULE, the default gas limit from Gloas on, which is not part of that
-/// check; mainnet publishes none (`GAS_LIMIT_SCHEDULE: []`, read 2026-12-16). Sources, read
-/// 2026-10-27: mainnet from ethereum/consensus-specs configs/mainnet.yaml, Hoodi and Sepolia
-/// from eth-clients/hoodi and eth-clients/sepolia metadata/config.yaml. Hoodi read again
-/// 2026-11-30 at eth-clients/hoodi 615af5e5, which schedules Gloas at epoch 143616
-/// (2026-12-15 19:12:24 UTC). A value here changes only with a new fork schedule, and then in
-/// a release.
+/// compares them with every beacon node's spec, as it does a file. Each also carries its
+/// GAS_LIMIT_SCHEDULE, the default gas limit from Gloas on, which is not part of that check.
+/// Sources, read 2026-10-27: mainnet from ethereum/consensus-specs configs/mainnet.yaml, Hoodi
+/// and Sepolia from eth-clients/hoodi and eth-clients/sepolia metadata/config.yaml. Hoodi read
+/// again 2026-11-30 at eth-clients/hoodi 615af5e5, which schedules Gloas at epoch 143616
+/// (2026-12-15 19:12:24 UTC). Mainnet read again 2026-12-27 at consensus-specs v1.7.3 (f6c5571),
+/// which schedules Gloas at epoch 505600 (2027-01-26 14:40:23 UTC); eth-clients/mainnet 8b2c59b
+/// has the same values. A value here changes only with a new fork schedule, and then in a
+/// release.
 module Eplix.Networks
 
 let private mainnet =
@@ -30,12 +31,15 @@ ELECTRA_FORK_EPOCH: 364032
 FULU_FORK_VERSION: 0x06000000
 FULU_FORK_EPOCH: 411392
 GLOAS_FORK_VERSION: 0x07000000
-GLOAS_FORK_EPOCH: 18446744073709551615
+GLOAS_FORK_EPOCH: 505600
 SECONDS_PER_SLOT: 12
 SLOT_DURATION_MS: 12000
 DEPOSIT_CHAIN_ID: 1
 DEPOSIT_NETWORK_ID: 1
 DEPOSIT_CONTRACT_ADDRESS: 0x00000000219ab540356cBB839Cbe05303d7705Fa
+GAS_LIMIT_SCHEDULE:
+  - EPOCH: 505600
+    GAS_LIMIT: 200000000
 """
 
 let private hoodi =

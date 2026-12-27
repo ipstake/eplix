@@ -33,7 +33,7 @@ let private joined (lines: Collections.Concurrent.ConcurrentQueue<string>) = Str
 
 /// A VC config over `count` nodes bn0.test, bn1.test, ... with the local keys 0 to 3, and the
 /// Gloas module when `gloas`.
-let private configWith (gloas: bool) (dir: string) (count: int) (threshold: int) (chain: string) =
+let configWith (gloas: bool) (dir: string) (count: int) (threshold: int) (chain: string) =
     let urls = String.Join(", ", [ for i in 0 .. count - 1 -> $"\"http://bn{i}.test\"" ])
     let gloasSection = if gloas then """, "gloas": { }""" else ""
 
@@ -67,7 +67,7 @@ let private nodesOf (h: Harness) (count: int) =
         for _ in 2..count -> new FakeBeaconNode(genesisTime, secondsPerSlot, slotsPerEpoch)
     ]
 
-let private optionsFor
+let optionsFor
     (h: Harness)
     (nodes: FakeBeaconNode list)
     (config: CoreConfig)
@@ -169,6 +169,51 @@ let tests =
                         "nothing signed from epoch 2"
                 })
 
+            // The other side of a rolling upgrade: a pinned config without the fork's epoch. A node
+            // release that schedules the fork is dropped at the next epoch check, and the VC stops
+            // once fewer nodes than the threshold are left. So the VC is upgraded before the nodes.
+            for upgraded in [ 1; 2; 3 ] do
+                testT $"pin without the fork: {upgraded} of 3 nodes that begin to schedule it" (fun () ->
+                    task {
+                        let! h, nodes, run, set, lines, cts =
+                            runAndChange 3 2 (fun ns ->
+                                for n in List.take upgraded ns do
+                                    n.GloasEpoch <- 500UL)
+
+                        let e = uint64 slotsPerEpoch
+
+                        if upgraded = 1 then
+                            do! h.RunSlots(e + 1UL, 3UL * e - 1UL)
+                            Expect.isFalse run.IsCompleted $"goes on with 2 nodes; log: {joined lines}"
+
+                            Expect.equal
+                                (set.Dropped |> Array.map snd)
+                                [| true; false; false |]
+                                "the upgraded node is out"
+
+                            Expect.isTrue
+                                (lines |> Seq.exists (fun l -> l.StartsWith "ERROR" && l.Contains "GLOAS_FORK_EPOCH"))
+                                "logged as an error, naming the key"
+
+                            cts.Cancel()
+                            let! r = run
+                            Expect.isOk r "stopped by the caller only"
+                        else
+                            let next = h.Clock.SlotStart(2UL * e) + TimeSpan.FromSeconds 3.0
+                            h.Time.Advance(next - h.Time.GetUtcNow())
+                            let! winner = Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds 20.0))
+                            Expect.isTrue (Object.ReferenceEquals(winner, run)) $"the VC stopped; log: {joined lines}"
+
+                            match run.Result with
+                            | Ok() -> failtest "the run must end with an error"
+                            | Error why -> Expect.stringContains why "GLOAS_FORK_EPOCH" "names the value"
+
+                            Expect.isTrue
+                                (nodes
+                                 |> List.forall (fun n -> n.Submissions |> Seq.forall (fun s -> s.Slot < 2UL * e)))
+                                "nothing signed from the next epoch on"
+                    })
+
             testT "a node that joins late on another chain is left out, and the VC goes on" (fun () ->
                 task {
                     let h = harness ()
@@ -269,7 +314,6 @@ let tests =
 
             testT "on a built-in network a node off the pin is left out and the VC starts on the others" (fun () ->
                 task {
-                    // Mainnet: it schedules no Gloas, so the local module alone may start.
                     let mainnet = (Networks.anchor "mainnet").Value
                     let pinned = (ChainSource.Network "mainnet").Pinned
                     // Well after Fulu (epoch 411392), so the Electra check passes.
@@ -289,7 +333,7 @@ let tests =
                     let nodes = [ fake (); fake (); fake () ]
                     nodes[1].ReportedGenesisTime <- mainnet.GenesisTime - 600UL
                     let dir = localVcDir (configYaml secondsPerSlot slotsPerEpoch)
-                    let config, modules = configFor dir 3 2 "\"network\": \"mainnet\""
+                    let config, modules = configWith true dir 3 2 "\"network\": \"mainnet\""
                     let log, lines = Log.memory ()
 
                     let opts =

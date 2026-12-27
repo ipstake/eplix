@@ -517,7 +517,10 @@ Differences from Vero: single answers fall back to the next node instead of fail
 Status, read 2026-10-23 (the Hoodi bullet 2026-11-30):
 
 - EIP-7732 is in Last Call, deadline 2026-11-01 (ethereum/EIPs `EIPS/eip-7732.md`).
-- Hoodi's Glamsterdam activation was unscheduled on 2026-10-22 (eth-clients/hoodi `2a7efb3c53`, "unschedule Hoodi Glamsterdam activation") and scheduled again on 2026-11-28, at epoch 143616 (2026-12-15 19:12:24 UTC) with `GLOAS_FORK_VERSION` `0x80000910` (eth-clients/hoodi `615af5e5`). Mainnet has no Gloas epoch.
+- Hoodi's Glamsterdam activation was unscheduled on 2026-10-22 (eth-clients/hoodi `2a7efb3c53`, "unschedule Hoodi Glamsterdam activation") and scheduled again on 2026-11-28, at epoch 143616 (2026-12-15 19:12:24 UTC) with `GLOAS_FORK_VERSION` `0x80000910` (eth-clients/hoodi `615af5e5`).
+- Mainnet, read 2026-12-27: Gloas at epoch 505600 (2027-01-26 14:40:23 UTC) with `GLOAS_FORK_VERSION` `0x07000000` and a scheduled gas limit of 200000000 from that epoch; the blob schedule is unchanged (consensus-specs v1.7.3 `f6c5571`, eth-clients/mainnet `8b2c59b`).
+- The Gloas code is written against consensus-specs `065bcd5c`, beacon-APIs `79b9b05` and `cd011c6`, and builder-specs `fce64468`. Compared 2026-12-27 with consensus-specs v1.7.3, beacon-APIs v5.0.0 and builder-specs `441cb56`: no container, domain, due time or endpoint the VC uses changed. The new checks on bids, envelopes and aggregates are the beacon node's. One wording change is outside Gloas: beacon-APIs #675 lets `sync_committee_selections` requests hold selections for the current slot only, and the `obol` module sends them a slot ahead; not checked against Charon.
+- EIP-8560 (Last Call): from epoch 501248 on mainnet (2027-01-07 06:27:35 UTC) until the Izar fork, blocks with attester slashings are invalid. The rule is the beacon node's, which must neither build nor accept such a block. It asks nothing of a validator client: Eplix signs the block its node built and does not look at `attester_slashings`, so a node without the rule can still give it an invalid block. The slashing protection stays as it is.
 - builder-specs marks the pre-Gloas `getHeader`, `registerValidator` and `submitBlindedBlockV2` as deprecated (ethereum/builder-specs `fce64468`, PR #169, 2026-10-20).
 - mev-boost has an open PR "Gloas" (flashbots/mev-boost #914, updated 2026-10-21) that adds the three Gloas builder API endpoints and keeps mev-boost as a proxy between beacon node and relays. Not merged.
 
@@ -741,10 +744,11 @@ GitHub, read 2026-10-23:
 - NethermindEth/nethermind PR #13611 at `782c083a`; master at `1d8b9abc` (SSZ generator, `Nethermind.Crypto/BlsSigner.cs`).
 - NethermindEth/blst-bindings at `c32153e1`.
 - NethermindEth/LeanCIL at `9ff227d5`.
-- ethereum/consensus-specs master `065bcd5c` (`specs/gloas/validator.md`, `builder.md`).
+- ethereum/consensus-specs master `065bcd5c` (`specs/gloas/validator.md`, `builder.md`), and v1.7.3 `f6c5571`, read 2026-12-27 (`configs/mainnet.yaml`, `specs/gloas/`).
 - ethereum/builder-specs main `fce64468` (`specs/gloas/builder.md`, `specs/gloas/validator.md`, PR #169).
 - ethereum/beacon-APIs master `79b9b05e` (`apis/validator/block.v4.yaml`, `duties/ptc.yaml`, `payload_attestation_data.yaml`, `duties/proposer.v2.yaml`, `proposer_preferences.yaml`, `builder_preferences.yaml`, `execution_payload_envelope.yaml`, `apis/beacon/execution_payload/envelope_get.yaml` and `envelope_post.yaml`, `types/gloas/builder_entry.yaml`), and master `cd011c6`, read 2026-11-30, for the fork epoch in `duties/ptc.yaml` (PRs #671 and #685).
-- ethereum/EIPs `EIPS/eip-7732.md` (Last Call, deadline 2026-11-01).
+- ethereum/EIPs `EIPS/eip-7732.md` (Last Call, deadline 2026-11-01) and `EIPS/eip-8560.md` (Last Call, deadline 2027-01-06).
+- eth-clients/mainnet `8b2c59b` (Gloas at epoch 505600, `ATTESTER_SLASHINGS_DISABLED_EPOCH` 501248).
 - eth-clients/hoodi `2a7efb3c53` (Glamsterdam unscheduled) and `615af5e5` (scheduled at epoch 143616).
 - serenita-org/vero at `b89214b` (`src/providers/multi_beacon_node.py`, `docs/docs/reference/using_multiple_beacon_nodes.md`).
 - flashbots/mev-boost PR #914 "Gloas" (open).

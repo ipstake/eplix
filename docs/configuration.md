@@ -79,7 +79,7 @@ The gas limit of a key is the target it signs in its proposer preferences (from 
 
 Without one, the default comes from the chain's `GAS_LIMIT_SCHEDULE` (EIP-8261), a list of `EPOCH` and `GAS_LIMIT` entries in the chain config. A duty uses the last entry at or before its own epoch, and 60000000 before the first entry. The epoch is the duty's, not the clock's: preferences signed in epoch 9 for a slot of epoch 10 use the entry of epoch 10. Validator registrations never carry a scheduled value: the schedule starts at the Gloas fork, where registrations end. The keymanager API reports the value of the current epoch.
 
-The built-in networks carry their published schedules: Hoodi 200000000 from epoch 143616, Sepolia 200000000 from epoch 353024. Mainnet publishes none, so its default stays 60000000 at every epoch. A `chain_config` file's schedule is read the same way:
+The built-in networks carry their published schedules: mainnet 200000000 from epoch 505600, Hoodi 200000000 from epoch 143616, Sepolia 200000000 from epoch 353024. A `chain_config` file's schedule is read the same way:
 
 ```yaml
 GAS_LIMIT_SCHEDULE:

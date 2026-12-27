@@ -445,6 +445,9 @@ let tests =
                     "not ready", Refused(Refusal.NotReadyUntil ValueNone)
                     "floor wait", Refused(Refusal.NotReadyUntil(ValueSome 13UL))
                     "policy denial", Refused(PolicyDenied "rate limited")
+                    // A runner without the fork in its schedule: another domain, or no Gloas kinds.
+                    "domain mismatch", Refused DomainMismatch
+                    "fork policy", Refused(PolicyDenied "SC_ERR_POLICY_FORK")
                     "unknown key", Refused UnknownKey
                 ] do
                 testT $"first member: {what}: the next member decides" (fun () ->
@@ -469,6 +472,45 @@ let tests =
                         Expect.isTrue (verifies key req got) $"the other three sign: {got.Describe}"
                         Expect.equal (List.ofSeq w.Asked |> List.take 2) [ 1UL; 2UL ] "r2 after r1"
                     })
+
+            // At a fork: runners whose fork schedule was not updated refuse every message of the new
+            // fork. One of four leaves 3 of 4; two of four leave no quorum, whatever their index.
+            for what, refusal in
+                [
+                    "domain mismatch", DomainMismatch
+                    "fork policy", PolicyDenied "SC_ERR_POLICY_FORK"
+                ] do
+                for late in [ [ 1UL ]; [ 4UL ]; [ 1UL; 2UL ]; [ 3UL; 4UL ] ] do
+                    let names = String.Join(" and ", late |> List.map (fun i -> $"r{i}"))
+
+                    testT $"3 of 4, {names} without the fork ({what}): signed only with 3 left" (fun () ->
+                        task {
+                            for ha in [ true; false ] do
+                                let key, rs = runners 7304 3 4
+
+                                let v =
+                                    vc
+                                        key
+                                        3
+                                        rs
+                                        { plain with
+                                            Wait = if ha then ValueSome longWait else ValueNone
+                                            Link =
+                                                fun i ->
+                                                    if List.contains i late then answers (Refused refusal) else direct
+                                        }
+
+                                for duty in [ vote 1; Duty.RandaoReveal 1UL ] do
+                                    let req = far key duty
+                                    let! o = signDeadline v req
+
+                                    if late.Length = 1 then
+                                        Expect.isTrue (verifies key req o) $"ha_peer {ha}: signed: {o.Describe}"
+                                    else
+                                        Expect.isFalse o.IsSigned $"ha_peer {ha}: no quorum: {o.Describe}"
+                                        // No halt: the key signs again once the runners have the fork.
+                                        Expect.isFalse (isSlashable o) $"ha_peer {ha}: not slashable: {o.Describe}"
+                        })
 
             testT "first member's failure is logged as a member's failure" (fun () ->
                 task {
