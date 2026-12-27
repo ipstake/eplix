@@ -220,11 +220,11 @@ let private chainConfigTests =
                         "each with EPOCH and GAS_LIMIT"
                         text
             }
-            test "hoodi and sepolia carry their published entry, mainnet none" {
+            test "each network carries its published entry" {
                 let of' name = entriesOf (okOf (ChainSource.Network name).GasLimitSchedule)
                 Expect.equal (of' "hoodi") [ 143_616UL, 200_000_000UL ] "eth-clients/hoodi 615af5e5"
                 Expect.equal (of' "sepolia") [ 353_024UL, 200_000_000UL ] "eth-clients/sepolia 7b1b9d95"
-                Expect.isEmpty (of' "mainnet") "consensus-specs mainnet.yaml: GAS_LIMIT_SCHEDULE: []"
+                Expect.equal (of' "mainnet") [ 505_600UL, 200_000_000UL ] "consensus-specs v1.7.3, mainnet.yaml"
                 let d = defaultsOfConfig [] (networkJson "hoodi" "")
                 Expect.equal (d.GasLimitFor(ValueNone, 143_615UL)) 60_000_000UL "hoodi before Gloas"
                 Expect.equal (d.GasLimitFor(ValueNone, 143_616UL)) 200_000_000UL "hoodi from Gloas"
@@ -241,19 +241,17 @@ let private chainConfigTests =
                 let hoodi = File.ReadAllText(Path.Combine(dir, "hoodi.eth-clients-615af5e5.yaml"))
                 Expect.isNonEmpty (entriesOf (okOf (GasLimitSchedule.parseYaml hoodi))) "the hoodi file has an entry"
             }
-            test "mainnet stays unchanged: the gas limits of a mainnet config are today's at every epoch" {
-                // Until v0.1.1 the gas limit of a key was its own value, else the config's
-                // gas_limit, else 60,000,000, whatever the epoch.
-                for more, configGas in [ "", 60_000_000UL; """, "gas_limit": 45000000""", 45_000_000UL ] do
-                    let d = defaultsOfConfig [] (networkJson "mainnet" more)
-                    Expect.isEmpty (entriesOf d.GasLimitSchedule) "no schedule"
-                    Expect.equal d.GasLimit configGas "the fixed default"
+            test "mainnet: the default is 60M before epoch 505600 and 200M from it; a set gas limit holds" {
+                let fork = 505_600UL
+                let d = defaultsOfConfig [] (networkJson "mainnet" "")
+                let set = defaultsOfConfig [] (networkJson "mainnet" """, "gas_limit": 45000000""")
 
-                    for e in epochs do
-                        Expect.equal (d.GasLimitAt e) configGas $"the default at epoch {e}"
-
-                        for own in [ ValueNone; ValueSome 36_000_000UL ] do
-                            Expect.equal (d.GasLimitFor(own, e)) (defaultValueArg own configGas) $"a key at epoch {e}"
+                for e in fork - 1UL :: fork :: epochs do
+                    let scheduled = if e < fork then 60_000_000UL else 200_000_000UL
+                    Expect.equal (d.GasLimitAt e) scheduled $"the default at epoch {e}"
+                    Expect.equal (d.GasLimitFor(ValueNone, e)) scheduled $"a key without its own at epoch {e}"
+                    Expect.equal (d.GasLimitFor(ValueSome 36_000_000UL, e)) 36_000_000UL $"a key's own at epoch {e}"
+                    Expect.equal (set.GasLimitAt e) 45_000_000UL $"the config's gas_limit at epoch {e}"
             }
         ]
 
@@ -311,7 +309,7 @@ let private nodeTests =
                 let p = ChainSpec.parseConfigYaml (chainYaml blockSchedule)
                 Expect.equal (p.TryFind GasLimitSchedule.Key) (Some "2:70000000,5:80000000") "as text"
                 let m = ChainSpec.parseConfigYaml (Networks.configYaml "mainnet").Value
-                Expect.equal (m.TryFind GasLimitSchedule.Key) None "mainnet's built-in config lists none"
+                Expect.equal (m.TryFind GasLimitSchedule.Key) (Some "505600:200000000") "mainnet's built-in config"
                 let e = ChainSpec.parseConfigYaml (chainYaml "GAS_LIMIT_SCHEDULE: []\n")
                 Expect.equal (e.TryFind GasLimitSchedule.Key) (Some "") "an empty list"
             }
